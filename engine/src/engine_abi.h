@@ -74,6 +74,15 @@ double gh_engine_note_total(void* engine, int32_t side);
 size_t gh_engine_poll(void* engine, GhGameplayEvent* buf, size_t capacity,
                       double nowMs);
 
+// Horizon-parameterized variant of gh_engine_poll: identical drain
+// semantics, but the pump fills toward nowMs + horizonMs instead of the
+// fixed internal lookahead. Lets hosts bound their materialization window
+// to what consumers can actually hold (e.g. a strumline's render
+// distance) instead of a fixed seconds-of-chart window that overflows on
+// ultra-dense charts. horizonMs <= 0 selects the default lookahead.
+size_t gh_engine_poll_h(void* engine, GhGameplayEvent* buf, size_t capacity,
+                        double nowMs, double horizonMs);
+
 // Rewind for restart / practice / scrub. Returns 0 on success.
 int32_t gh_engine_seek(void* engine, double tMs);
 

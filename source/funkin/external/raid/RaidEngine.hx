@@ -35,6 +35,16 @@ extern class RaidEngine
 	public static function poll(engine:cpp.Pointer<cpp.Void>, nowMs:Float):Int;
 
 	/**
+	 * Horizon-parameterized [[poll]]: the engine fills toward
+	 * `nowMs + horizonMs` instead of its fixed internal lookahead.
+	 * Lets the stream bound materialization to what the strumlines can
+	 * actually spawn (render distance) rather than a fixed seconds-of-
+	 * chart window. `horizonMs <= 0` selects the default lookahead.
+	 */
+	@:native("rs_engine_poll_h")
+	public static function pollH(engine:cpp.Pointer<cpp.Void>, nowMs:Float, horizonMs:Float):Int;
+
+	/**
 	 * Reads field `field` (0-9) of event `index` from the last poll:
 	 * 0 timeMs, 1 lane, 2 side, 3 lengthMs, 4 kind, 5 noteKind,
 	 * 6 noteFlags, 7 noteType, 8 stack, 9 id.

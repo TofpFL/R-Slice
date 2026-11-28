@@ -28,9 +28,11 @@ void* rs_engine_open(const char* path) {
 
 void rs_engine_close(void* eng) { gh_engine_close(eng); }
 
-int rs_engine_poll(void* eng, double nowMs) {
+static int pollImpl(void* eng, double nowMs, double horizonMs, bool useHorizon) {
     if (!eng) return 0;
-    g_count = int(gh_engine_poll(eng, g_events, kMaxEvents, nowMs));
+    g_count = int(useHorizon
+        ? gh_engine_poll_h(eng, g_events, kMaxEvents, nowMs, horizonMs)
+        : gh_engine_poll(eng, g_events, kMaxEvents, nowMs));
     for (int i = 0; i < g_count; ++i) {
         const GhGameplayEvent& g = g_events[i];
         double* f = g_flat + i * kFlatFields;
@@ -42,6 +44,12 @@ int rs_engine_poll(void* eng, double nowMs) {
         f[5] = double(g.stack);
     }
     return g_count;
+}
+
+int rs_engine_poll(void* eng, double nowMs) { return pollImpl(eng, nowMs, 0.0, false); }
+
+int rs_engine_poll_h(void* eng, double nowMs, double horizonMs) {
+    return pollImpl(eng, nowMs, horizonMs, true);
 }
 
 const double* rs_events_flat() { return g_flat; }

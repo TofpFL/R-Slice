@@ -57,7 +57,7 @@ class Strumline extends FlxSpriteGroup
   static inline var GROUP_DEAD_KEEP:Int = 256;
   static final NOTE_SPLASH_CAP:Int = 6;
 
-  var renderDistanceMs(get, never):Float;
+  public var renderDistanceMs(get, never):Float;
 
   /**
    * The custom render distance for the strumline.

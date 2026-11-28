@@ -140,7 +140,11 @@ private:
     double maxSus_[2][9]{};
     bool held_[9]{};
     double lastMs_ = -1e18;
-    double gcMarginMs_ = 30000.0;
+    // 5s covers the slowest scroll-off/fade; the old 30s default retained
+    // ~30s of resolved LaneNotes, which at spam-chart densities is GBs.
+    // Streaming charts don't support mid-song rewind past the kept
+    // window anyway, so a longer margin buys nothing.
+    double gcMarginMs_ = 5000.0;
     double accSum_ = 0;
     unsigned autoLanes_ = 0;
     long long mult_[2] = {1, 1};

@@ -44,6 +44,31 @@ class RaidChartStream
 	/** Last native chunk-cache stats string (`hits=… misses=… decodes=… cached=… cap=…`). */
 	public var cacheStats:String = '';
 
+	/**
+	 * Extra song-ms the engine is asked to fill beyond the furthest
+	 * strumline render distance. Covers frame hitches and poll granularity;
+	 * the noteData cap is the real bound, this only keeps the pipeline fed.
+	 */
+	static inline var HORIZON_MARGIN_MS:Float = 300;
+
+	/**
+	 * Hard cap on resident `SongNoteData` per strumline. When either side
+	 * reaches it the feed pauses (engine backpressure) until consumption
+	 * frees space — memory stays bounded no matter the chart's logical
+	 * event count or instantaneous density. Override with RAID_NOTE_CAP.
+	 */
+	static var noteCap:Int = -1;
+	static function getNoteCap():Int
+	{
+		if (noteCap < 0)
+		{
+			var env:String = Sys.getEnv("RAID_NOTE_CAP") ?? "";
+			var v:Int = env.length > 0 ? Std.parseInt(env) : 0;
+			noteCap = v > 0 ? v : 131072;
+		}
+		return noteCap;
+	}
+
 	var closed:Bool = false;
 
 	public function new(path:String)
@@ -99,16 +124,36 @@ class RaidChartStream
 		RaidProf.begin("stream");
 		RaidEngine.prefetch(engine, nowMs, 16000);
 
+		// Bounded materialization window. The strumlines can only spawn
+		// notes within their render distance, so the engine is asked to
+		// fill only that far ahead (+ margin for frame hitches) instead of
+		// its fixed multi-second lookahead — on ultra-dense charts the
+		// difference between "4 s of events" and "what fits on screen" is
+		// millions of resident SongNoteData objects.
+		var horizonMs:Float = Math.max(
+			player.renderDistanceMs, opponent.renderDistanceMs) + HORIZON_MARGIN_MS;
+
+		// Hard bound: when either strumline's noteData reaches the cap the
+		// feed pauses entirely. The engine's fedUs stalls (native
+		// backpressure), pending/evsBuf stay bounded, and NOTHING is
+		// dropped — events are simply delivered later, in order, as the
+		// strumlines consume. On extreme charts this degrades to
+		// just-in-time delivery instead of an OOM.
+		var capped:Bool = player.noteData.length >= getNoteCap() ||
+			opponent.noteData.length >= getNoteCap();
+
 		// The native side buffers converted events internally; a dense
 		// burst can exceed the 8192-event poll capacity, so drain until
 		// empty (bounded) rather than letting stragglers arrive a frame
 		// late and get skipped as "past" notes.
 		var polled:Int = 0;
-		for (round in 0...8)
+		if (!capped)
 		{
-			var n:Int = RaidEngine.poll(engine, nowMs);
-			if (n <= 0) break;
-			polled += n;
+			for (round in 0...8)
+			{
+				var n:Int = RaidEngine.pollH(engine, nowMs, horizonMs);
+				if (n <= 0) break;
+				polled += n;
 			// Bulk-read path: one native buffer, 6 doubles/event —
 			// replaces ~8 extern calls per event on dense charts.
 			var flat = RaidEngine.eventsFlat();
@@ -135,6 +180,7 @@ class RaidChartStream
 				// combo and note counts multiply by it downstream.
 				note.stack = Std.int(Math.max(1.0, flat[b + 5]));
 				target.addNoteData(note, false); // events arrive time-sorted
+			}
 			}
 		}
 
@@ -241,11 +287,17 @@ class RaidChartStream
 	 * bounded on dense charts. Entries below `nextNoteIndex` were already
 	 * scanned by Strumline.updateNotes (spawned or skipped as past); live
 	 * NoteSprites keep their own reference to the SongNoteData object.
+	 *
+	 * Splices eagerly once a meaningful prefix accumulates — the old
+	 * "only when more than half is dead" rule let the array grow to the
+	 * entire feed window on dense charts because the unspawned tail kept
+	 * `length` large. The splice is one pointer memmove over the
+	 * surviving tail, bounded by the note cap.
 	 */
 	static function compact(strumline:Strumline):Void
 	{
 		var n:Int = strumline.nextNoteIndex;
-		if (n > 8192 && n * 2 > strumline.noteData.length)
+		if (n >= 32768)
 		{
 			strumline.noteData.splice(0, n);
 			strumline.nextNoteIndex = 0;

@@ -229,8 +229,28 @@ class RaidNoteJudge
 	{
 		var travel:Float = travelMs();
 		var count:Int = datas.length;
-		while (head < count && times[head] < songPosition - travel)
-			head++;
+		// Records are retired two ways:
+		//  - far-past notes that never materialized (stalled path)
+		//  - materialized records whose sprite has been judged — the
+		//    sprite carries the outcome from here on, so keeping the
+		//    record for the full scroll-off travel window just wastes
+		//    memory on dense charts (records ≈ density × travel).
+		// Compare mode keeps records until travel-past so `checked`
+		// accounting stays intact.
+		var retireJudged:Bool = !compareMode;
+		while (head < count)
+		{
+			if (times[head] < songPosition - travel) { head++; continue; }
+			if (retireJudged)
+			{
+				var s:Null<NoteSprite> = sprites[head];
+				if (s != null && (s.hasBeenHit || s.hasMissed ||
+					s.handledMiss || !s.alive)) { head++; continue; }
+			}
+			break;
+		}
+		// head may have passed scanCursor — never rescan retired records.
+		if (scanCursor < head) scanCursor = head;
 		if (head >= 4096)
 		{
 			var removed:Int = head;

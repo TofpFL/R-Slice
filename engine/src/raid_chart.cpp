@@ -40,6 +40,27 @@ std::string num(double v) {
     return buf;
 }
 
+// Reclaim the consumed prefix of the parallel evsBuf_/idxBuf_ pair —
+// same scheme as engine_abi.cpp's compactPair: a vector can only release
+// memory from the back, so without this the consumed prefix stays
+// resident until a full drain that may never arrive under saturation.
+void compactPair(std::vector<Event>& buf, std::vector<uint64_t>& buf2,
+                 std::vector<Event>& scratch,
+                 std::vector<uint64_t>& scratch2, size_t& pos,
+                 size_t threshold) {
+    if (pos >= buf.size()) {
+        buf.clear(); buf2.clear(); scratch.clear(); scratch2.clear();
+        pos = 0;
+        return;
+    }
+    if (pos < threshold) return;
+    scratch.assign(buf.begin() + pos, buf.end());
+    scratch2.assign(buf2.begin() + pos, buf2.end());
+    buf.swap(scratch);
+    buf2.swap(scratch2);
+    pos = 0;
+}
+
 // Builds the meta JSON stored in the file. `stats` may be null while
 // encoding (stats are only known after writeRaid); the caller patches them
 // via Info afterwards — the stored stats block is best-effort.
@@ -362,6 +383,7 @@ bool PlaybackFeed::advance(double songMs, Session& session, int keys,
             int64_t(std::max(0.0, songMs) * 1000.0) + kEmergencyAheadUs;
         int slices = 0;
         while (fedUs_ < endUs &&
+               evsBuf_.size() - bufPos_ < kMaxBufferedEvents &&
                (fedUs_ < emergencyUs ? slices < kMaxEmergencySlices
                                      : slices < kMaxFetchSlices)) {
             if (bufPos_ >= evsBuf_.size()) {
@@ -408,11 +430,8 @@ bool PlaybackFeed::advance(double songMs, Session& session, int keys,
         }
         lastConvertMs_ = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - c0).count();
-        if (bufPos_ >= evsBuf_.size()) {
-            evsBuf_.clear();
-            idxBuf_.clear();
-            bufPos_ = 0;
-        }
+        compactPair(evsBuf_, idxBuf_, evsScratch_, idxScratch_, bufPos_,
+                    kCompactThreshold);
         const auto g0 = std::chrono::steady_clock::now();
         session.gcBefore(songMs);
         lastGcMs_ = std::chrono::duration<double, std::milli>(

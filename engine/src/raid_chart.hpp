@@ -123,6 +123,8 @@ public:
         bufPos_ = 0;
         evsBuf_.clear();
         idxBuf_.clear();
+        evsScratch_.clear();
+        idxScratch_.clear();
     }
 
     // Feeds every event in (fedUs, songMs + kLookaheadMs) into `session`
@@ -170,8 +172,19 @@ private:
     // (the pump horizon), so deferring them cannot delay judgement.
     std::vector<Event> evsBuf_;
     std::vector<uint64_t> idxBuf_;
+    // Scratch targets for prefix compaction — see engine_abi.cpp's
+    // compactPair. A consumed prefix would otherwise stay resident until
+    // the buffer fully drains, which during a dense-chart burst grew the
+    // buffer to ~170M events (~5 GiB) on E404C.
+    std::vector<Event> evsScratch_;
+    std::vector<uint64_t> idxScratch_;
     size_t bufPos_ = 0;
     static constexpr size_t kMaxConvert = 32768;
+    // Undrained (fetched-but-unconverted) event cap — same budget role as
+    // AbiEngine's kMaxBufferedEvents. Past it the fetch loop stalls
+    // (fedUs_ preserved, order kept) instead of growing without bound.
+    static constexpr size_t kMaxBufferedEvents = size_t(2) << 20;
+    static constexpr size_t kCompactThreshold = size_t(1) << 18;
     // Pump fetches the lookahead horizon in bounded song-time slices so a
     // cold-cache decode burst spreads across frames instead of landing in
     // one pump() call. Order is preserved: slices are contiguous.

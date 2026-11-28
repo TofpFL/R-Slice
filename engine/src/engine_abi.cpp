@@ -37,10 +37,24 @@ constexpr int kMaxEmergencySlices = 16;
 constexpr double kLookaheadMs = 4000.0;
 constexpr double kPrefetchMs = 16000.0;
 constexpr size_t kMaxConvert = 32768;
-// Pumped-but-unconverted event backlog cap. evsBuf+idxBuf cost ~32 B/event;
-// 4M events ≈ 130 MiB. Past this the pump stalls (fedUs preserved) instead
-// of growing without bound — a lagging song beats an OOM freeze.
-constexpr size_t kMaxBufferedEvents = size_t(4) << 20;
+// Pumped-but-unconverted + converted-but-undrained event backlog cap,
+// counted TOGETHER so total buffered events stay bounded regardless of
+// where they sit in the pipeline. evsBuf+idxBuf cost ~32 B/event,
+// pending ~48 B/event; 2M mixed ≈ 80-96 MiB worst case. Past this the
+// pump stalls (fedUs preserved) instead of growing without bound — a
+// lagging song beats an OOM freeze. (Previously only the unconverted
+// half was counted, so `pending` could grow without limit while the
+// consumer fell behind — the E404C memory-exhaustion path.)
+constexpr size_t kMaxBufferedEvents = size_t(2) << 20;
+// Converted events awaiting the caller's drain are capped at half the
+// total budget so a stalled consumer cannot starve the fetch side
+// entirely; conversion simply pauses until drainPending catches up.
+constexpr size_t kMaxPendingEvents = size_t(1) << 20;
+// Reclaim a consumed vector prefix once this many entries sit before the
+// cursor. Each compaction copies only the live tail, so the amortized
+// cost is O(1) per event; the prefix's capacity is actually released
+// (a plain clear() cannot free memory until the tail is also gone).
+constexpr size_t kCompactThreshold = size_t(1) << 18;
 
 }  // namespace
 
@@ -57,17 +71,33 @@ struct AbiEngine {
     std::vector<Event> evsBuf;
     std::vector<uint64_t> idxBuf;
     size_t bufPos = 0;
+    // Scratch targets for prefix compaction: vectors can only release
+    // memory from the back, so a consumed prefix would otherwise stay
+    // resident until the buffer fully drains — during a sustained
+    // dense-chart burst that grew evsBuf past 170M events (~5 GiB) even
+    // though the unconsumed backlog was capped. compactPrefix() moves
+    // the live tail into scratch and swaps, bounding total size.
+    std::vector<Event> evsScratch;
+    std::vector<uint64_t> idxScratch;
     int64_t fedUs = std::numeric_limits<int64_t>::min() / 4;
     int64_t prefetchUs = 0;
     uint64_t fedEvents = 0;
 
     // Converted-but-undrained events awaiting the caller's buffer.
     std::vector<GhGameplayEvent> pending;
+    std::vector<GhGameplayEvent> pendingScratch;
     size_t pendingPos = 0;
     size_t maxBuffered = kMaxBufferedEvents;
 
     double lastPumpMs = 0, lastConvertMs = 0;
     std::string lastErr;
+
+    // True when the .raid meta section carried stack-weighted
+    // playerNotes/opponentNotes — note_total() can then answer from meta
+    // in O(1) instead of expanding every chunk in the file (which is
+    // impossible for trillion-event charts and used to stall song start
+    // for tens of seconds on dense ones).
+    bool metaHasTotals = false;
 
     // Cached stack-weighted note totals per side (-1 = all); <0 = not
     // computed yet. Index by side+1 so -1..2 map to 0..3.
@@ -94,6 +124,46 @@ GhGameplayEvent convert(const Event& e, uint64_t globalIdx) {
     g.aux = 0;
     g.id = globalIdx;
     return g;
+}
+
+// Reclaim the consumed prefix of a vector+cursor pair by moving the live
+// tail into scratch and swapping — O(tail) copy, amortized over the
+// consumed prefix, and it actually releases the prefix's memory (unlike
+// waiting for a full drain, which may never come during saturation).
+template <typename T, typename U>
+void compactPrefix(std::vector<T>& buf, std::vector<U>& scratch, size_t& pos,
+                   size_t threshold) {
+    if (pos >= buf.size()) {
+        buf.clear();
+        scratch.clear();
+        pos = 0;
+        return;
+    }
+    if (pos < threshold) return;
+    scratch.assign(buf.begin() + pos, buf.end());
+    buf.swap(scratch);
+    pos = 0;
+}
+
+// evsBuf/idxBuf are parallel vectors sharing one cursor — compact both
+// with the same prefix length.
+void compactPair(std::vector<Event>& buf, std::vector<uint64_t>& buf2,
+                 std::vector<Event>& scratch, std::vector<uint64_t>& scratch2,
+                 size_t& pos, size_t threshold) {
+    if (pos >= buf.size()) {
+        buf.clear();
+        buf2.clear();
+        scratch.clear();
+        scratch2.clear();
+        pos = 0;
+        return;
+    }
+    if (pos < threshold) return;
+    scratch.assign(buf.begin() + pos, buf.end());
+    scratch2.assign(buf2.begin() + pos, buf2.end());
+    buf.swap(scratch);
+    buf2.swap(scratch2);
+    pos = 0;
 }
 
 // Top up evsBuf toward (nowMs + lookahead) in bounded slices, then convert
@@ -146,17 +216,30 @@ std::string findMetadataJson(const std::string& chartPath) {
     return best.empty() ? first : best;
 }
 
-bool pumpAndConvert(AbiEngine& eng, double nowMs, std::string& err) {
+bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
+                    std::string& err) {
+    // horizonMs <= 0 keeps the historical fixed lookahead; callers that
+    // know their consumption window (e.g. strumline render distance) pass
+    // a tighter horizon so resident event counts stay proportional to
+    // what can actually be used, not to a fixed seconds-of-chart span.
+    const double lookMs = horizonMs > 0 ? horizonMs : kLookaheadMs;
     const int64_t endUs =
-        int64_t(std::max(0.0, nowMs + kLookaheadMs) * 1000.0);
+        int64_t(std::max(0.0, nowMs + lookMs) * 1000.0);
     eng.lastPumpMs = eng.lastConvertMs = 0;
+    // Total undrained backlog: unconverted evsBuf tail + converted
+    // pending tail. Both count against the same budget — counting only
+    // evsBuf let `pending` grow without bound while the caller lagged.
+    const auto backlog = [&eng]() -> size_t {
+        return (eng.evsBuf.size() - eng.bufPos) +
+               (eng.pending.size() - eng.pendingPos);
+    };
     {
         const auto p0 = std::chrono::steady_clock::now();
         const int64_t emergencyUs =
             int64_t(std::max(0.0, nowMs) * 1000.0) + kEmergencyAheadUs;
         int slices = 0;
         while (eng.fedUs < endUs &&
-               (eng.evsBuf.size() - eng.bufPos) < eng.maxBuffered &&
+               backlog() < eng.maxBuffered &&
                (eng.fedUs < emergencyUs ? slices < kMaxEmergencySlices
                                         : slices < kMaxFetchSlices)) {
             if (eng.bufPos >= eng.evsBuf.size()) {
@@ -181,7 +264,11 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, std::string& err) {
         eng.lastPumpMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - p0).count();
     }
-    if (eng.bufPos < eng.evsBuf.size()) {
+    // Conversion is capped independently: a consumer that stops draining
+    // must not let `pending` grow past kMaxPendingEvents. Unconverted
+    // events simply stay in evsBuf (time-ordered) until the next call.
+    if (eng.bufPos < eng.evsBuf.size() &&
+        eng.pending.size() - eng.pendingPos < kMaxPendingEvents) {
         const auto c0 = std::chrono::steady_clock::now();
         const size_t stop =
             std::min(eng.evsBuf.size(), eng.bufPos + kMaxConvert);
@@ -192,11 +279,8 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, std::string& err) {
         }
         eng.lastConvertMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - c0).count();
-        if (eng.bufPos >= eng.evsBuf.size()) {
-            eng.evsBuf.clear();
-            eng.idxBuf.clear();
-            eng.bufPos = 0;
-        }
+        compactPair(eng.evsBuf, eng.idxBuf, eng.evsScratch, eng.idxScratch,
+                    eng.bufPos, kCompactThreshold);
     }
     // Prefetch — same adaptive window as PlaybackFeed::advance.
     if (endUs >= eng.prefetchUs) {
@@ -226,10 +310,8 @@ size_t drainPending(AbiEngine& eng, GhGameplayEvent* buf, size_t capacity) {
                     n * sizeof(GhGameplayEvent));
         eng.pendingPos += n;
     }
-    if (eng.pendingPos == eng.pending.size()) {
-        eng.pending.clear();
-        eng.pendingPos = 0;
-    }
+    compactPrefix(eng.pending, eng.pendingScratch, eng.pendingPos,
+                  kCompactThreshold);
     return n;
 }
 
@@ -266,7 +348,7 @@ void* gh_engine_open(const char* path, char* err, size_t errLen) {
     eng->idxBuf.reserve(8192);
     eng->pending.reserve(8192);
     // Optional tuning knobs (all off by default):
-    //   RAID_EVENT_CAP=<events>  evsBuf backlog cap (default 4M)
+    //   RAID_EVENT_CAP=<events>  total backlog cap (default 2M)
     //   RAID_CACHE_MB=<MiB>      chunk-LRU memory budget (default 128)
     //   RAID_DECODES=<n>         concurrent chunk decodes (default 2)
     if (const char* s = std::getenv("RAID_EVENT_CAP")) {
@@ -274,6 +356,13 @@ void* gh_engine_open(const char* path, char* err, size_t errLen) {
         if (v) eng->maxBuffered = size_t(v);
     }
     if (eng->stream) {
+        // The encoder stamps stack-weighted per-side totals into the meta
+        // section; when present, note_total() answers from meta instead of
+        // expanding every chunk (O(chart) -> O(1), and no LRU pollution).
+        const std::string mj = eng->stream->reader().metaJson();
+        eng->metaHasTotals =
+            mj.find("\"playerNotes\"") != std::string::npos &&
+            mj.find("\"opponentNotes\"") != std::string::npos;
         if (const char* s = std::getenv("RAID_CACHE_MB")) {
             const unsigned long long v = std::strtoull(s, nullptr, 10);
             if (v) eng->stream->reader().setMemoryBudgetBytes(v << 20);
@@ -316,6 +405,17 @@ double gh_engine_note_total(void* engine, int32_t side) {
     // side: 0 opponent, 1 player, 2 gf, -1 all. Cache slot = side + 1.
     int idx = (int)side + 1;
     if (idx < 0 || idx > 3) return 0;
+    // .raid meta fast path: the encoder's stack-weighted totals are exact
+    // (every expanded event carries its stack; gf notes do not exist in
+    // the format — side is masked to 0/1 on decode). Falls back to the
+    // full decode below for files whose meta lacks the fields.
+    if (eng.stream && eng.metaHasTotals) {
+        if (side == 1) return double(eng.meta.playerNotes);
+        if (side == 0) return double(eng.meta.opponentNotes);
+        if (side == -1)
+            return double(eng.meta.playerNotes + eng.meta.opponentNotes);
+        return 0;  // side 2 (gf): no such events in .raid
+    }
     // First call decodes every chunk once and fills all side caches.
     if (eng.noteTotals[0] < 0) {
         uint64_t perSide[3] = {0, 0, 0};
@@ -358,18 +458,18 @@ double gh_engine_note_total(void* engine, int32_t side) {
     return eng.noteTotals[idx];
 }
 
-size_t gh_engine_poll(void* engine, GhGameplayEvent* buf, size_t capacity,
-                      double nowMs) {
-    if (!engine || !buf || capacity == 0) return 0;
-    auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
-
+static size_t enginePollImpl(gh::raid::AbiEngine& eng, GhGameplayEvent* buf,
+                             size_t capacity, double nowMs,
+                             double horizonMs) {
     size_t written = gh::raid::drainPending(eng, buf, capacity);
     if (written == capacity) return written;
 
     if (!eng.stream) {
         // JSON engine: materialized notes, emitted in time order up to
         // the same lookahead horizon the RAID feed uses.
-        const double horizon = std::max(0.0, nowMs + gh::raid::kLookaheadMs);
+        const double horizon =
+            std::max(0.0, nowMs + (horizonMs > 0 ? horizonMs
+                                                 : gh::raid::kLookaheadMs));
         const auto& notes = eng.jsonChart.notes;
         while (written < capacity && eng.jsonCursor < notes.size() &&
                notes[eng.jsonCursor].time <= horizon) {
@@ -382,12 +482,26 @@ size_t gh_engine_poll(void* engine, GhGameplayEvent* buf, size_t capacity,
 
     std::string err;
     eng.lastErr.clear();
-    if (!gh::raid::pumpAndConvert(eng, nowMs, err)) {
+    if (!gh::raid::pumpAndConvert(eng, nowMs, horizonMs, err)) {
         eng.lastErr = err;
         return written;
     }
     written += gh::raid::drainPending(eng, buf + written, capacity - written);
     return written;
+}
+
+size_t gh_engine_poll(void* engine, GhGameplayEvent* buf, size_t capacity,
+                      double nowMs) {
+    if (!engine || !buf || capacity == 0) return 0;
+    return enginePollImpl(*static_cast<gh::raid::AbiEngine*>(engine), buf,
+                          capacity, nowMs, 0.0);
+}
+
+size_t gh_engine_poll_h(void* engine, GhGameplayEvent* buf, size_t capacity,
+                        double nowMs, double horizonMs) {
+    if (!engine || !buf || capacity == 0) return 0;
+    return enginePollImpl(*static_cast<gh::raid::AbiEngine*>(engine), buf,
+                          capacity, nowMs, horizonMs);
 }
 
 int32_t gh_engine_seek(void* engine, double tMs) {
@@ -407,8 +521,11 @@ int32_t gh_engine_seek(void* engine, double tMs) {
     eng.prefetchUs = 0;
     eng.evsBuf.clear();
     eng.idxBuf.clear();
+    eng.evsScratch.clear();
+    eng.idxScratch.clear();
     eng.bufPos = 0;
     eng.pending.clear();
+    eng.pendingScratch.clear();
     eng.pendingPos = 0;
     eng.stream->resetPrefetch();
     return 0;

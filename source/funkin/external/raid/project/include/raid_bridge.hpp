@@ -17,6 +17,10 @@ void  rs_engine_close(void* eng);
 //   0 timeMs   1 lane   2 side   3 lengthMs   4 kind
 //   5 noteKind 6 noteFlags 7 noteType 8 stack 9 id
 int    rs_engine_poll(void* eng, double nowMs);
+// Horizon-parameterized poll: pump fills toward nowMs + horizonMs instead
+// of the fixed internal lookahead. horizonMs <= 0 = default. Same drain
+// semantics and flat-buffer layout as rs_engine_poll.
+int    rs_engine_poll_h(void* eng, double nowMs, double horizonMs);
 double rs_event_field(int index, int field);
 // Flat per-event buffer filled by the last rs_engine_poll: 6 doubles per
 // event in the order [timeMs, lane, side, lengthMs, kind, stack]. Valid
