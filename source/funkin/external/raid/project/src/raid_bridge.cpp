@@ -10,8 +10,8 @@ namespace {
 
 constexpr int kMaxEvents = 8192;
 // Fields per event in g_flat, matching the order RaidChartStream.pump reads:
-// [timeMs, lane, side, lengthMs, kind, stack]. Haxe Float == C double.
-constexpr int kFlatFields = 6;
+// [timeMs, lane, side, lengthMs, kind, stack, id]. Haxe Float == C double.
+constexpr int kFlatFields = 7;
 
 GhGameplayEvent g_events[kMaxEvents];
 double g_flat[kMaxEvents * kFlatFields];
@@ -42,6 +42,7 @@ static int pollImpl(void* eng, double nowMs, double horizonMs, bool useHorizon) 
         f[3] = double(g.lengthMs);
         f[4] = double(g.kind);
         f[5] = double(g.stack);
+        f[6] = double(g.id);
     }
     return g_count;
 }

@@ -43,11 +43,13 @@ class RaidGLNotes
 	/** Per-note static data, appended as notes enter the stream window. */
 	public var times:Array<Float> = [];
 	public var dirs:Array<Int> = [];
-	public var noteObjs:Array<SongNoteData> = [];
+	/** Engine event uid per note — stable identity for kill tracking. */
+	public var uids:Array<Float> = [];
+	/** Parallel kill flags — set when the note's sprite is judged. */
+	var gdead:Array<Bool> = [];
 
-	/** Notes removed by judgement (hit/miss) — skipped at render time.
-	 *  Keyed by SongNoteData identity because NoteSprites are recycled. */
-	var deadNotes:Map<SongNoteData, Bool> = new Map<SongNoteData, Bool>();
+	/** Synthetic uid source for notes that somehow lack `raidUid`. */
+	static var synthUid:Float = -1e15;
 
 	/** First index that can still be on screen; earlier entries are compacted away. */
 	var head:Int = 0;
@@ -120,10 +122,26 @@ class RaidGLNotes
 	 */
 	public function addNote(note:SongNoteData, sprite:Null<NoteSprite>):Void
 	{
-		var d:Int = note.getDirection() % Strumline.KEY_COUNT;
-		times.push(note.time);
+		// Persist a synthetic uid on the note so noteKilled() resolves the
+		// same identity later.
+		var uid:Float = note.raidUid;
+		if (uid < 0) { uid = synthUid -= 1; note.raidUid = uid; }
+		addNoteRaw(note.time, note.data, sprite, uid);
+	}
+
+	/**
+	 * Record a note from primitives — no `SongNoteData` needed. Used for
+	 * deferred-materialization records (judge path). `data` is the
+	 * strumline data int; direction is derived as `data % KEY_COUNT`.
+	 */
+	public function addNoteRaw(time:Float, data:Int, sprite:Null<NoteSprite>, uid:Float = -1):Void
+	{
+		var d:Int = data % Strumline.KEY_COUNT;
+		times.push(time);
 		dirs.push(d);
-		noteObjs.push(note);
+		if (uid < 0) uid = synthUid -= 1;
+		uids.push(uid);
+		gdead.push(false);
 		if (dirData[d] == null && sprite == null)
 			sprite = strumline.buildDirProbeSprite(d);
 		if (sprite != null) captureDir(d, sprite);
@@ -131,7 +149,7 @@ class RaidGLNotes
 		if (glHandle >= 0)
 		{
 			// Always append — staging indices must stay aligned with
-			// times[]/noteObjs[] even when dir constants aren't captured yet
+			// times[]/uids[] even when dir constants aren't captured yet
 			// (unset dirs produce degenerate zero-area quads = invisible,
 			// matching the CPU path's `d == null` skip).
 			if (d < glDirSent.length)
@@ -139,7 +157,7 @@ class RaidGLNotes
 				var dd = dirData[d];
 				if (dd != null && !glDirSent[d]) { glDirSent[d] = true; pushDirToGL(d, dd); }
 			}
-			RaidGLSmoke.notesAdd(glHandle, note.time, d);
+			RaidGLSmoke.notesAdd(glHandle, time, d);
 		}
 		#end
 	}
@@ -151,25 +169,25 @@ class RaidGLNotes
 	 */
 	public function noteKilled(note:SongNoteData):Void
 	{
-		if (note != null) deadNotes.set(note, true);
-		if (glHandle >= 0 && note != null)
+		if (note == null || note.raidUid == -1) return;
+		var idx:Int = findUidIndex(note.raidUid, note.time);
+		if (idx >= 0)
 		{
-			var idx:Int = findNoteIndex(note);
+			gdead[idx] = true;
 			#if (windows && cpp)
-			if (idx >= 0) RaidGLSmoke.notesKill(glHandle, idx);
+			if (glHandle >= 0) RaidGLSmoke.notesKill(glHandle, idx);
 			#end
 		}
 	}
 
 	/**
-	 * Index of `note` in the time-sorted arrays (binary search on time,
-	 * identity scan inside equal-time runs). -1 when absent.
+	 * Index of the note with engine `uid` in the time-sorted arrays
+	 * (binary search on `t`, uid scan inside equal-time runs). -1 when absent.
 	 */
-	function findNoteIndex(note:SongNoteData):Int
+	function findUidIndex(uid:Float, t:Float):Int
 	{
 		var lo:Int = head;
 		var hi:Int = times.length - 1;
-		var t:Float = note.time;
 		while (lo <= hi)
 		{
 			var mid:Int = (lo + hi) >> 1;
@@ -177,12 +195,12 @@ class RaidGLNotes
 			else if (times[mid] > t) hi = mid - 1;
 			else
 			{
-				// Scan the equal-time run for identity.
+				// Scan the equal-time run for the uid.
 				var j:Int = mid;
 				while (j > head && times[j - 1] == t) j--;
 				while (j < times.length && times[j] == t)
 				{
-					if (noteObjs[j] == note) return j;
+					if (uids[j] == uid) return j;
 					j++;
 				}
 				return -1;
@@ -195,8 +213,8 @@ class RaidGLNotes
 	{
 		times.resize(0);
 		dirs.resize(0);
-		noteObjs.resize(0);
-		deadNotes.clear();
+		uids.resize(0);
+		gdead.resize(0);
 		head = 0;
 		dirData = [];
 		glBitmap = null;
@@ -285,14 +303,14 @@ class RaidGLNotes
 			var count0:Int = times.length;
 			while (head < count0 && times[head] < cutoff)
 			{
-				deadNotes.remove(noteObjs[head]);
 				head++;
 			}
 			if (head >= 4096)
 			{
 				times.splice(0, head);
 				dirs.splice(0, head);
-				noteObjs.splice(0, head);
+				uids.splice(0, head);
+				gdead.splice(0, head);
 				#if (windows && cpp)
 				if (glHandle >= 0) RaidGLSmoke.notesRemovePrefix(glHandle, head);
 				#end
@@ -331,7 +349,7 @@ class RaidGLNotes
 			it++;
 			// Dead (judged) notes can only exist near the judgement
 			// instant — skip the map lookup for everything else.
-			if (times[i] <= now + 500 && deadNotes.get(noteObjs[i]) == true) continue;
+			if (times[i] <= now + 500 && gdead[i]) continue;
 			var d = dirData[dirs[i]];
 			if (d == null || d.bitmap != bitmap) continue;
 
@@ -404,10 +422,9 @@ class RaidGLNotes
 			}
 			RaidGLSmoke.notesAdd(glHandle, times[i], d);
 		}
-		for (n in deadNotes.keys())
+		for (i in 0...times.length)
 		{
-			var idx:Int = findNoteIndex(n);
-			if (idx >= 0) RaidGLSmoke.notesKill(glHandle, idx);
+			if (gdead[i]) RaidGLSmoke.notesKill(glHandle, i);
 		}
 	}
 

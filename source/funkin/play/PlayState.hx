@@ -3465,7 +3465,7 @@ class PlayState extends MusicBeatSubState
       pendingByDir = [[], [], [], []];
       for (idx in raidJudge.getPendingMayHit(Conductor.instance.songPosition))
       {
-        pendingByDir[raidJudge.datas[idx].getDirection() % Strumline.KEY_COUNT].push(idx);
+        pendingByDir[raidJudge.dirAt(idx)].push(idx);
         pendingTotal++;
       }
     }
@@ -4604,8 +4604,10 @@ class PlayState extends MusicBeatSubState
       raidStream.seek(Conductor.instance.songPosition - Constants.HIT_WINDOW_MS - 100);
       playerStrumline.noteData = [];
       playerStrumline.nextNoteIndex = 0;
+      playerStrumline.clearRaidPending();
       opponentStrumline.noteData = [];
       opponentStrumline.nextNoteIndex = 0;
+      opponentStrumline.clearRaidPending();
       playerStrumline.raidGLNotes?.reset();
       playerStrumline.raidJudge?.reset();
       opponentStrumline.raidGLNotes?.reset();

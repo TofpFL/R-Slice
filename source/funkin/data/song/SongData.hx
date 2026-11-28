@@ -1126,6 +1126,16 @@ class SongNoteDataRaw implements ICloneable<SongNoteDataRaw>
   @:jignored
   public var stack:Int = 1;
 
+  /**
+   * Stable identity for streamed (.raid / engine-fed) notes, taken from
+   * the engine's global expanded event index. Lets GPU/stream consumers
+   * track a note without holding the SongNoteData object itself, which
+   * deferred materialization may not have created yet. -1 = unset.
+   * Runtime-only: never serialized (@:jignored).
+   */
+  @:jignored
+  public var raidUid:Float = -1;
+
   public function new(time:Float, data:Int, length:Float = 0, kind:String = '', ?params:Array<NoteParamData>)
   {
     this.time = time;

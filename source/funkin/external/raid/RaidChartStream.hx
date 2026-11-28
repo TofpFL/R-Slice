@@ -133,14 +133,14 @@ class RaidChartStream
 		var horizonMs:Float = Math.max(
 			player.renderDistanceMs, opponent.renderDistanceMs) + HORIZON_MARGIN_MS;
 
-		// Hard bound: when either strumline's noteData reaches the cap the
-		// feed pauses entirely. The engine's fedUs stalls (native
+		// Hard bound: when either strumline's pending queue reaches the cap
+		// the feed pauses entirely. The engine's fedUs stalls (native
 		// backpressure), pending/evsBuf stay bounded, and NOTHING is
 		// dropped — events are simply delivered later, in order, as the
 		// strumlines consume. On extreme charts this degrades to
 		// just-in-time delivery instead of an OOM.
-		var capped:Bool = player.noteData.length >= getNoteCap() ||
-			opponent.noteData.length >= getNoteCap();
+		var capped:Bool = player.raidPendingCount() >= getNoteCap() ||
+			opponent.raidPendingCount() >= getNoteCap();
 
 		// The native side buffers converted events internally; a dense
 		// burst can exceed the 8192-event poll capacity, so drain until
@@ -159,7 +159,7 @@ class RaidChartStream
 			var flat = RaidEngine.eventsFlat();
 			for (i in 0...n)
 			{
-				var b:Int = i * 6;
+				var b:Int = i * 7;
 				// kind 0 = note; camera/character/stage events are not
 				// produced by the backend yet.
 				if (flat[b + 4] != 0) continue;
@@ -171,15 +171,18 @@ class RaidChartStream
 				var target:Strumline = side == 1 ? player : side == 0 ? opponent : null;
 				if (target == null) continue; // gf notes: no third strumline
 
-				// SongNoteData.data = strumlineIndex * 4 + direction.
+				// Deferred materialization: events enter the strumline as
+				// primitives — no SongNoteData is allocated here. The
+				// strumline drain decides judge-record vs sprite path and
+				// only then constructs the object (or never, for notes
+				// that auto-resolve).
+				// data = strumlineIndex * 4 + direction.
 				var data:Int = (side == 1 ? 0 : 4) + lane;
-				var note = new SongNoteData(
-					flat[b], data,
-					flat[b + 3], "", null);
 				// Stacked notes: one press hits the whole stack; score,
 				// combo and note counts multiply by it downstream.
-				note.stack = Std.int(Math.max(1.0, flat[b + 5]));
-				target.addNoteData(note, false); // events arrive time-sorted
+				target.addRaidPending(
+					flat[b], data, flat[b + 3],
+					Std.int(Math.max(1.0, flat[b + 5])), flat[b + 6]);
 			}
 			}
 		}
@@ -209,8 +212,8 @@ class RaidChartStream
 				' events=' + Std.int(logicalEvents) +
 				' frame=' + Std.int(frameEmaMs * 10) / 10 + 'ms' +
 				' worst=' + Std.int(frameWorstMs) + 'ms' +
-				' playerData=' + player.noteData.length +
-				' oppData=' + opponent.noteData.length +
+				' playerPend=' + player.raidPendingCount() +
+				' oppPend=' + opponent.raidPendingCount() +
 				' playerSprites=' + player.notes.members.length +
 				' oppSprites=' + opponent.notes.members.length +
 				' cache{' + stats + '}' +

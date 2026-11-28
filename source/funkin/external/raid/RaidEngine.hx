@@ -53,9 +53,9 @@ extern class RaidEngine
 	public static function field(index:Int, field:Int):Float;
 
 	/**
-	 * Flat buffer of the last poll's events: 6 doubles per event in the
-	 * order [timeMs, lane, side, lengthMs, kind, stack]. Read as
-	 * `flat[eventIndex * 6 + field]`. Valid until the next poll.
+	 * Flat buffer of the last poll's events: 7 doubles per event in the
+	 * order [timeMs, lane, side, lengthMs, kind, stack, id]. Read as
+	 * `flat[eventIndex * 7 + field]`. Valid until the next poll.
 	 */
 	@:native("rs_events_flat")
 	public static function eventsFlat():cpp.Pointer<Float>;

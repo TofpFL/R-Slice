@@ -36,13 +36,66 @@ window* was unbounded.
 | `pending` (converted, undrained) | ≤ 1M events (~48 MB) | `kMaxPendingEvents` conversion pause + `compactPrefix` |
 | Total native event backlog | ≤ ~3.3M events (~125 MB) | `backlog() = evsBuf-tail + pending-tail` counted together |
 | Decode chunk LRU | 128 MiB (`cached=5,592,405` events cap) | existing byte-budget LRU, unchanged |
-| `noteData` per strumline | ≤ 131,072 (`RAID_NOTE_CAP`) | feed pause = backpressure; order preserved, zero drops |
-| `RaidNoteJudge` records | ~horizon window + 4,096 splice threshold | judged-sprite early retirement |
+| `noteData`/`raidPend*` per strumline | ≤ 131,072 (`RAID_NOTE_CAP`) | feed pause = backpressure; order preserved, zero drops |
+| `RaidNoteJudge` records | ~horizon window + 32,768 splice threshold | judged-sprite early retirement; primitive arrays ~40 B/record |
 | `Session` lanes (native path) | ~4 s lookahead unresolved + 5 s resolved | `gcBefore` + `gcMarginMs_=5000` |
 
 Backpressure semantics: when a budget is hit the engine **stalls `fedUs`**
 (position preserved, ordering preserved) rather than dropping events.
 Consumers that keep up never see the stall.
+
+## Phase 2b — deferred materialization (rolling window + object recycling)
+
+Second-generation fix for the *throughput* ceiling the first pass exposed:
+memory stayed bounded but E404C's ~3M events/sec still allocated one
+`SongNoteData` (+ `params` array) per event at feed time — GC churn that
+saturated the frame budget and starved the strumlines.
+
+**Design: primitives in, objects out.** Streamed events now travel as
+flat primitives end-to-end; `SongNoteData` is constructed only at the
+last moment it can matter:
+
+```
+engine flat event ──> Strumline.raidPend* (5 primitive arrays, no alloc)
+                          │  drained by updateNotes at renderWindowStart
+                          ├─ judge-eligible tap ──> RaidNoteJudge.addRaw
+                          │     (times/pdata/pstack/puid/sprites — ~40 B,
+                          │      no object) + RaidGLNotes.addNoteRaw
+                          │     └─ materialize() at judgement ──> builds
+                          │        SongNoteData lazily, then NoteSprite
+                          └─ everything else (holds/kinded/customPos/
+                             compareMode) ──> SongNoteData built here,
+                             sprite path unchanged
+```
+
+- **`Strumline.raidPend{Time,Data,Len,Stack,Uid}`** — per-strumline FIFO,
+  drained through the *same* `songStart/hitWindowStart/renderWindowStart`
+  gate the `noteData` scan used. `raidPendingCount()` feeds the
+  `RAID_NOTE_CAP` backpressure check (unchanged semantics: stall, never
+  drop). Consumed prefix splices at 65,536.
+- **`RaidNoteJudge`** — added `pdata/pstack/puid` primitive arrays;
+  `datas[i]` stays `null` until `materialize(i)` lazily constructs the
+  `SongNoteData` (only for records that actually get judged — auto-side
+  hits, miss-edge, or human presses via `getPendingMayHit`/`dirAt`).
+  `dirAt(i)` answers the input path's direction query without touching
+  `datas`.
+- **`RaidGLNotes`** — `noteObjs` (object identity) replaced by `uids`
+  (engine event id, stable across seeks) + a parallel `gdead` flag array.
+  `findUidIndex` keeps the binary-search + equal-time-run scan; kill
+  lookup is now O(1) flag set instead of a `Map` (which also couldn't key
+  on `Float` anyway). `addNoteRaw` feeds GPU batches without any
+  `SongNoteData`.
+- **`SongNoteData.raidUid`** — new `@:jignored` field carrying the engine
+  event id (flat buffer field 7, `uint64 → double`, exact to 2^53).
+- **`raid_bridge.cpp`** — flat event stride 6 → 7 fields, appends `g.id`.
+
+Allocation profile at ~3M events/sec: before ≈ 3M `SongNoteData`+params
+allocs/sec at feed time; after ≈ 0 for judge-eligible notes (the
+materialized `SongNoteData` is built inside `materialize()`, amortized
+with the sprite it feeds) plus ~40 B/record of primitive arrays for the
+judgement window. The garbled visuals are unchanged — same notes reach
+the GPU batch — but the per-event CPU cost drops to a handful of array
+pushes.
 
 ## Phase 3 — pattern-aware streaming
 
@@ -99,6 +152,6 @@ past 256 K consumed entries, which small charts never reach).
 
 - `gh_engine_cache_stats` → `hits/misses/decodes/bytes/cached/cap`
 - `stream_bench` prints `buf/pos/pend/pump/conv/rd/em/st/leaf/lskip/bufcap/cpat`
-- `RaidChartStream` traces `playerData/oppData/playerSprites/oppSprites`
+- `RaidChartStream` traces `playerPend/oppPend/playerSprites/oppSprites`
   + frame p50/p95/p99 every 2 s (`RAID-STREAM`), overridable via
   `RAID_NOTE_CAP`.

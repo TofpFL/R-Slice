@@ -205,6 +205,24 @@ class Strumline extends FlxSpriteGroup
   public var nextNoteIndex:Int = -1;
 
   /**
+   * Deferred-materialization queue for engine-streamed (.raid / JSON-via-
+   * engine) notes. Parallel primitive arrays — one entry per polled event,
+   * NO `SongNoteData` allocation. `updateNotes` drains entries inside the
+   * same render-window gate as `noteData` and only constructs a
+   * `SongNoteData` for notes that take the sprite path (holds, kinded
+   * notes, custom-position charts, compare mode) or at judge
+   * materialization time. This keeps resident memory proportional to the
+   * active window even on charts with hundreds of millions of events.
+   */
+  public var raidPendTime:Array<Float> = [];
+  public var raidPendData:Array<Int> = [];
+  public var raidPendLen:Array<Float> = [];
+  public var raidPendStack:Array<Int> = [];
+  public var raidPendUid:Array<Float> = [];
+  /** First unconsumed index into the raidPend* arrays. */
+  public var raidPendHead:Int = 0;
+
+  /**
    * GPU-batched note renderer for `.raid` charts. When set, standard notes
    * are additionally recorded here and drawn as one instanced-style batch;
    * the `notes` sprite group is hidden from the draw traversal (sprites are
@@ -597,7 +615,12 @@ class Strumline extends FlxSpriteGroup
    */
   public function updateNotes():Void
   {
-    if (noteData.length == 0) return;
+    // noteData stays empty for engine-streamed charts — their notes live
+    // in the raidPend* primitive queue until drained below. Live sprites
+    // (members is a high-water recycle pool) still need per-frame updates,
+    // so only skip when literally nothing exists.
+    if (noteData.length == 0 && raidPendHead >= raidPendTime.length
+      && notes.members.length == 0 && holdNotes.members.length == 0) return;
     RaidProf.begin("strum");
 
     // `notes.members` doubles as the sprite recycle pool: killed sprites
@@ -620,6 +643,81 @@ class Strumline extends FlxSpriteGroup
     var songStart:Float = PlayState.instance?.startTimestamp ?? 0.0;
     var hitWindowStart:Float = conductorInUse.songPosition - Constants.HIT_WINDOW_MS;
     var renderWindowStart:Float = conductorInUse.songPosition + renderDistanceMs;
+
+    // Drain the streamed-note primitive queue through the same
+    // render-window gate as noteData below. Judge-eligible notes become
+    // RaidNoteJudge records (or raw GL entries) with NO SongNoteData
+    // allocation; everything else materializes the object here, at the
+    // last moment before it can actually appear on screen.
+    if (raidPendHead < raidPendTime.length)
+    {
+      var pendCount:Int = raidPendTime.length;
+      var pi:Int = raidPendHead;
+      while (pi < pendCount)
+      {
+        var pt:Float = raidPendTime[pi];
+        if (pt < songStart || pt < hitWindowStart)
+        {
+          // Note is in the past, skip it.
+          pi++;
+          continue;
+        }
+        if (pt > renderWindowStart) break; // too far ahead to render
+
+        var pLen:Float = raidPendLen[pi];
+        var pData:Int = raidPendData[pi];
+        var pStack:Int = raidPendStack[pi];
+        var pUid:Float = raidPendUid[pi];
+
+        // kind is always null for streamed notes (the flat event buffer
+        // carries no noteKind yet), so length==0 is the tap-note test.
+        if (raidJudge != null && !customPositionData && pLen == 0
+          && !raidJudge.compareMode)
+        {
+          raidJudge.addRaw(pt, pData, pStack, pUid);
+          if (raidGLNotes != null && !customPositionData)
+            raidGLNotes.addNoteRaw(pt, pData, null, pUid);
+        }
+        else
+        {
+          var snd:SongNoteData = new SongNoteData(pt, pData, pLen, "");
+          snd.stack = pStack > 0 ? pStack : 1;
+          snd.raidUid = pUid;
+
+          var noteSprite:Null<NoteSprite> = null;
+          if (raidJudge != null && !customPositionData && pLen == 0)
+          {
+            // compareMode: sprite now, record alongside for verification.
+            noteSprite = buildNoteSprite(snd);
+            raidJudge.add(snd, noteSprite);
+          }
+          else
+          {
+            noteSprite = buildNoteSprite(snd);
+            if (noteSprite != null && pLen > 0)
+              noteSprite.holdNoteSprite = buildHoldNoteSprite(snd);
+          }
+
+          if (noteSprite != null) onNoteIncoming.dispatch(noteSprite);
+          if (raidGLNotes != null && !customPositionData)
+            raidGLNotes.addNote(snd, noteSprite);
+        }
+        pi++;
+      }
+      raidPendHead = pi;
+
+      // Compact the consumed prefix once it grows large (same policy as
+      // RaidChartStream.compact for noteData).
+      if (raidPendHead >= 65536)
+      {
+        raidPendTime.splice(0, raidPendHead);
+        raidPendData.splice(0, raidPendHead);
+        raidPendLen.splice(0, raidPendHead);
+        raidPendStack.splice(0, raidPendHead);
+        raidPendUid.splice(0, raidPendHead);
+        raidPendHead = 0;
+      }
+    }
 
     for (noteIndex in nextNoteIndex...noteData.length)
     {
@@ -885,6 +983,7 @@ class Strumline extends FlxSpriteGroup
     clean();
     raidGLNotes?.reset();
     raidJudge?.reset();
+    clearRaidPending();
     // By setting noteIndex to 0, the next update will skip past all the notes that are in the past.
     nextNoteIndex = 0;
   }
@@ -995,6 +1094,7 @@ class Strumline extends FlxSpriteGroup
     this.nextNoteIndex = 0;
     raidGLNotes?.reset();
     raidJudge?.reset();
+    clearRaidPending();
 
     // Sort the notes by strumtime.
     this.noteData.insertionSort(compareNoteData.bind(FlxSort.ASCENDING));
@@ -1012,6 +1112,42 @@ class Strumline extends FlxSpriteGroup
 
     this.noteData.push(note);
     if (sort) this.noteData.sort(compareNoteData.bind(FlxSort.ASCENDING));
+  }
+
+  /**
+   * Queue a streamed note as primitives — no `SongNoteData` allocation.
+   * Called by `RaidChartStream.pump` for every engine note event; entries
+   * are drained by `updateNotes` in arrival (time-sorted) order.
+   * @param time Note timestamp (song ms).
+   * @param data Strumline data int (strumlineIndex*KEY_COUNT + direction).
+   * @param length Hold length in ms (0 = tap note).
+   * @param stack Score stack weight (1 = normal).
+   * @param uid Stable engine event id (identity for kill tracking).
+   */
+  public function addRaidPending(time:Float, data:Int, length:Float, stack:Int, uid:Float):Void
+  {
+    raidPendTime.push(time);
+    raidPendData.push(data);
+    raidPendLen.push(length);
+    raidPendStack.push(stack);
+    raidPendUid.push(uid);
+  }
+
+  /** Unconsumed pending entries (excludes the drained prefix). */
+  public function raidPendingCount():Int
+  {
+    return raidPendTime.length - raidPendHead;
+  }
+
+  /** Drop all queued streamed notes (seek/reset). */
+  public function clearRaidPending():Void
+  {
+    raidPendTime.resize(0);
+    raidPendData.resize(0);
+    raidPendLen.resize(0);
+    raidPendStack.resize(0);
+    raidPendUid.resize(0);
+    raidPendHead = 0;
   }
 
   /**

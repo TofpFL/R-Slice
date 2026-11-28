@@ -31,9 +31,20 @@ class RaidNoteJudge
 {
 	public var strumline:Strumline;
 
-	/** Pending records, sorted by note time (same order as `noteData`). */
+	/**
+	 * Pending records, sorted by note time. `datas[i]` stays `null` until
+	 * the record materializes — pending records are carried as primitives
+	 * (`times`/`pdata`/`pstack`/`puid`) so millions of streamed events do
+	 * not each allocate a `SongNoteData`.
+	 */
 	public var datas:Array<SongNoteData> = [];
 	var times:Array<Float> = [];
+	/** Strumline data (strumlineIndex*KEY_COUNT+dir) per record — always set. */
+	var pdata:Array<Int> = [];
+	/** Score stack per record — always set. */
+	var pstack:Array<Int> = [];
+	/** Engine event uid per record — always set. */
+	var puid:Array<Float> = [];
 	/** Parallel sprite refs — null until the note is judged/materialized. */
 	var sprites:Array<Null<NoteSprite>> = [];
 	/** Compare-mode: record already outcome-checked (count once). */
@@ -70,6 +81,9 @@ class RaidNoteJudge
 	{
 		datas.resize(0);
 		times.resize(0);
+		pdata.resize(0);
+		pstack.resize(0);
+		puid.resize(0);
 		sprites.resize(0);
 		checked.resize(0);
 		head = 0;
@@ -88,14 +102,41 @@ class RaidNoteJudge
 	{
 		datas.push(data);
 		times.push(data.time);
+		pdata.push(data.data);
+		pstack.push(data.stack);
+		puid.push(data.raidUid);
 		sprites.push(sprite ?? null);
 		checked.push(false);
 	}
 
 	/**
+	 * Record a judge-eligible note from primitives — no `SongNoteData`
+	 * allocation. `data` is the strumline data int (strumlineIndex*4+dir),
+	 * `uid` the engine event id. `datas[i]` is filled lazily by
+	 * `materialize`.
+	 */
+	public function addRaw(time:Float, data:Int, stack:Int, uid:Float):Void
+	{
+		datas.push(null);
+		times.push(time);
+		pdata.push(data);
+		pstack.push(stack);
+		puid.push(uid);
+		sprites.push(null);
+		checked.push(false);
+	}
+
+	/** Direction (`data % strumlineSize`) of record `i` without materializing. */
+	public inline function dirAt(i:Int):Int
+	{
+		return pdata[i] % Strumline.KEY_COUNT;
+	}
+
+	/**
 	 * Materialize the `NoteSprite` for record `i` and hand it to the normal
 	 * sprite judgement path. Idempotent — returns the existing sprite if the
-	 * record was already materialized.
+	 * record was already materialized. Lazily creates the `SongNoteData`
+	 * for records added via `addRaw`.
 	 */
 	public function materialize(i:Int):Null<NoteSprite>
 	{
@@ -104,6 +145,13 @@ class RaidNoteJudge
 		if (s != null) return s;
 
 		var data = datas[i];
+		if (data == null)
+		{
+			data = new SongNoteData(times[i], pdata[i], 0, "");
+			data.stack = pstack[i] > 0 ? pstack[i] : 1;
+			data.raidUid = puid[i];
+			datas[i] = data;
+		}
 		s = strumline.buildNoteSprite(data);
 		if (s == null) return null;
 		if (data.length > 0) s.holdNoteSprite = strumline.buildHoldNoteSprite(data);
@@ -251,11 +299,14 @@ class RaidNoteJudge
 		}
 		// head may have passed scanCursor — never rescan retired records.
 		if (scanCursor < head) scanCursor = head;
-		if (head >= 4096)
+		if (head >= 32768)
 		{
 			var removed:Int = head;
 			datas.splice(0, head);
 			times.splice(0, head);
+			pdata.splice(0, head);
+			pstack.splice(0, head);
+			puid.splice(0, head);
 			sprites.splice(0, head);
 			checked.splice(0, head);
 			head = 0;
