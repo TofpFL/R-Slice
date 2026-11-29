@@ -648,9 +648,9 @@ class BaseCharacter extends Bopper
     }
   }
 
-  function playComboAnimation(comboCount:Int):Void
+  function playComboAnimation(comboCount:Float):Void
   {
-    var comboAnim = 'combo${comboCount}';
+    var comboAnim = 'combo${Std.int(comboCount)}';
     if (hasAnimation(comboAnim))
     {
       log('Playing combo animation "${comboAnim}"');
@@ -658,7 +658,7 @@ class BaseCharacter extends Bopper
     }
   }
 
-  function playComboDropAnimation(comboCount:Int):Void
+  function playComboDropAnimation(comboCount:Float):Void
   {
     var dropAnim:Null<String> = null;
 

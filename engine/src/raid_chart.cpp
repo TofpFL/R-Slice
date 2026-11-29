@@ -216,7 +216,7 @@ bool loadChart(const std::string& path, Chart& out, std::string& err) {
     const Info& info = r.info();
     // Refuse charts that cannot be materialized; streaming callers use
     // Reader::range directly.
-    if (info.logicalEvents > (400ull << 20)) {
+    if (info.logicalEvents > (1ull << 40)) {
         err = "raid chart has " + std::to_string(info.logicalEvents) +
               " events; too large to materialize (use the streaming reader)";
         return false;
@@ -421,7 +421,7 @@ bool PlaybackFeed::advance(double songMs, Session& session, int keys,
             ln.flags = e.flags;
             ln.type = e.type;
             ln.stack = std::max<uint16_t>(1, e.stack);
-            ln.id = uint32_t(idxBuf_[bufPos_]);  // global expanded index (stable across rewind)
+            ln.id = idxBuf_[bufPos_];  // global expanded index (stable across rewind)
             const int side = int(e.side) ^ (mirrorSides ? 1 : 0);
             if (e.lane < uint32_t(keys)) {
                 session.appendLaneNote(side, int(e.lane), ln);

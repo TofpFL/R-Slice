@@ -247,9 +247,9 @@ class PlayState extends MusicBeatSubState
   public var health:Float = Constants.HEALTH_STARTING;
 
   /** Running count of player-side notes hit (Note Counter HUD). */
-  public var playerNotesHit:Int = 0;
+  public var playerNotesHit:Float = 0;
   /** Running count of opponent-side notes hit (Note Counter HUD). */
-  public var opponentNotesHit:Int = 0;
+  public var opponentNotesHit:Float = 0;
 
   /**
    * The player's current score.
@@ -2761,7 +2761,7 @@ class PlayState extends MusicBeatSubState
       // that fills totalNotes, so take the engine's stack-weighted total
       // (one press hits a whole stack; the tally counts every note).
       if (raidStream.noteTotal > 0)
-        Highscore.tallies.totalNotes = Std.int(raidStream.noteTotal);
+        Highscore.tallies.totalNotes = raidStream.noteTotal;
       hudPlayerTotal = raidStream.noteTotal;
       hudOpponentTotal = raidStream.opponentTotal;
 
@@ -3816,7 +3816,7 @@ class PlayState extends MusicBeatSubState
   /**
      * Handles rating popups when a note is hit.
      */
-  function popUpScore(daRating:String, ?combo:Int):Void
+  function popUpScore(daRating:String, ?combo:Float):Void
   {
     if (daRating == 'miss')
     {
@@ -3926,8 +3926,8 @@ class PlayState extends MusicBeatSubState
     if (currentSong != null && currentSong.validScore)
     {
       // crackhead double thingie, sets whether was new highscore, AND saves the song!
-      var data = {
-        score: Std.int(songScore),
+      var data:SaveScoreData = {
+        score: songScore,
         tallies: {
           sick: Highscore.tallies.sick,
           good: Highscore.tallies.good,
@@ -3976,7 +3976,7 @@ class PlayState extends MusicBeatSubState
 
       // Determine the score rank for this song we just finished.
       var scoreRank:Null<ScoringRank> = Scoring.calculateRank({
-        score: Std.int(songScore),
+        score: songScore,
         tallies: {
           sick: Highscore.tallies.sick,
           good: Highscore.tallies.good,
@@ -4011,7 +4011,7 @@ class PlayState extends MusicBeatSubState
     {
       isNewHighscore = false;
 
-      PlayStatePlaylist.campaignScore += Std.int(songScore);
+      PlayStatePlaylist.campaignScore += songScore;
 
       // Pop the next song ID from the list.
       // Returns null if the list is empty.
@@ -4021,7 +4021,7 @@ class PlayState extends MusicBeatSubState
       {
         if (currentSong.validScore)
         {
-          var data = {
+          var data:SaveScoreData = {
             score: PlayStatePlaylist.campaignScore,
             tallies: {
               // TODO: Sum up the values for the whole week!
@@ -4044,7 +4044,7 @@ class PlayState extends MusicBeatSubState
             Medals.awardStoryLevel(PlayStatePlaylist.campaignId);
 
             // Submit the score for the Story level to Newgrounds.
-            Leaderboards.submitLevelScore(PlayStatePlaylist.campaignId, PlayStatePlaylist.campaignDifficulty, PlayStatePlaylist.campaignScore);
+            Leaderboards.submitLevelScore(PlayStatePlaylist.campaignId, PlayStatePlaylist.campaignDifficulty, Std.int(PlayStatePlaylist.campaignScore));
 
             Events.logCompleteLevel(PlayStatePlaylist.campaignId);
             #end
@@ -4343,7 +4343,7 @@ class PlayState extends MusicBeatSubState
       title: PlayStatePlaylist.isStoryMode ? ('${PlayStatePlaylist.campaignTitle}') : ('${currentChart.songName} by ${currentChart.songArtist}'),
       prevScoreData: prevScoreData,
       scoreData: {
-        score: PlayStatePlaylist.isStoryMode ? PlayStatePlaylist.campaignScore : Std.int(songScore),
+        score: PlayStatePlaylist.isStoryMode ? PlayStatePlaylist.campaignScore : songScore,
         tallies: {
           sick: talliesToUse.sick,
           good: talliesToUse.good,

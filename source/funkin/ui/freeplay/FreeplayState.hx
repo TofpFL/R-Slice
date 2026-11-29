@@ -162,7 +162,7 @@ class FreeplayState extends MusicBeatSubState
   var lerpCompletion:Float = 0;
   var intendedCompletion:Float = 0;
   var lerpScore:Float = 0;
-  var intendedScore:Int = 0;
+  var intendedScore:Float = 0;
   var grpDifficulties:FlxTypedSpriteGroup<DifficultySprite>;
   var difficultyDots:FlxTypedSpriteGroup<DifficultyDot>;
 
@@ -1713,7 +1713,7 @@ class FreeplayState extends MusicBeatSubState
       lerpCompletion = intendedCompletion;
     }
 
-    fpScoreDisplay.updateScore(Std.int(lerpScore));
+    fpScoreDisplay.updateScore(lerpScore);
 
     // sets the text of the completion percentage. Perhaps eventually we may want to generalize this,
     // but for now we can just clamp the values between 0 and 100.

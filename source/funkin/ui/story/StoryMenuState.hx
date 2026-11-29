@@ -42,8 +42,8 @@ class StoryMenuState extends MusicBeatState
   var currentLevel:Level;
   var isLevelUnlocked:Bool;
   var currentLevelTitle:LevelTitle;
-  var highScore:Int = 42069420;
-  var highScoreLerp:Int = 12345678;
+  var highScore:Float = 42069420;
+  var highScoreLerp:Float = 12345678;
   var exitingMenu:Bool = false;
   var selectedLevel:Bool = false;
   //
@@ -313,7 +313,7 @@ class StoryMenuState extends MusicBeatState
   {
     Conductor.instance.update();
 
-    highScoreLerp = Std.int(MathUtil.snap(MathUtil.smoothLerpPrecision(highScoreLerp, highScore, elapsed, 0.307), highScore, 1));
+    highScoreLerp = MathUtil.snap(MathUtil.smoothLerpPrecision(highScoreLerp, highScore, elapsed, 0.307), highScore, 1);
 
     var commaSeparated:Bool = true;
     scoreText.text = 'LEVEL SCORE: ${FlxStringUtil.formatMoney(highScoreLerp, false, commaSeparated)}';

@@ -6,20 +6,20 @@ import flixel.group.FlxSpriteGroup.FlxTypedSpriteGroup;
 @:nullSafety
 class FreeplayScore extends FlxTypedSpriteGroup<ScoreNum>
 {
-  public var scoreShit(default, set):Int = 0;
+  public var scoreShit(default, set):Float = 0;
 
-  function set_scoreShit(val):Int
+  function set_scoreShit(val):Float
   {
     if (group == null || group.members == null) return val;
 
-    var dumbNumb:Int = Std.parseInt(Std.string(val)) ?? 0;
-    dumbNumb = Std.int(Math.min(dumbNumb, Math.pow(10, group.members.length) - 1));
+    var dumbNumb:Float = Math.floor(val);
+    dumbNumb = Math.min(dumbNumb, Math.pow(10, group.members.length) - 1);
 
     var loopNum:Int = group.members.length - 1;
 
     while (dumbNumb > 0)
     {
-      group.members[loopNum].digit = dumbNumb % 10;
+      group.members[loopNum].digit = Std.int(dumbNumb % 10);
 
       dumbNumb = Math.floor(dumbNumb / 10);
       loopNum--;
@@ -34,7 +34,7 @@ class FreeplayScore extends FlxTypedSpriteGroup<ScoreNum>
     return val;
   }
 
-  public function new(x:Float, y:Float, digitCount:Int, scoreShit:Int = 100, ?styleData:FreeplayStyle)
+  public function new(x:Float, y:Float, digitCount:Int, scoreShit:Float = 100, ?styleData:FreeplayStyle)
   {
     super(0, y);
 
@@ -53,7 +53,7 @@ class FreeplayScore extends FlxTypedSpriteGroup<ScoreNum>
     this.scoreShit = scoreShit;
   }
 
-  public function updateScore(scoreNew:Int)
+  public function updateScore(scoreNew:Float)
   {
     scoreShit = scoreNew;
   }

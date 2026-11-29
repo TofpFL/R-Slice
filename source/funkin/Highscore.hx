@@ -38,7 +38,7 @@ class Highscore
     // Current combo = use most recent.
     combinedTally.combo = newTally.combo;
     // Max combo = use maximum value.
-    combinedTally.maxCombo = Std.int(Math.max(newTally.maxCombo, baseTally.maxCombo));
+    combinedTally.maxCombo = Math.max(newTally.maxCombo, baseTally.maxCombo);
 
     return combinedTally;
   }
@@ -70,28 +70,28 @@ abstract Tallies(RawTallies)
  */
 typedef RawTallies =
 {
-  var combo:Int;
+  var combo:Float;
 
   /**
    * How many notes you let scroll by.
    */
-  var missed:Int;
+  var missed:Float;
 
-  var shit:Int;
-  var bad:Int;
-  var good:Int;
-  var sick:Int;
-  var maxCombo:Int;
-  var score:Int;
+  var shit:Float;
+  var bad:Float;
+  var good:Float;
+  var sick:Float;
+  var maxCombo:Float;
+  var score:Float;
   var isNewHighscore:Bool;
 
   /**
    * How many notes total that you hit. (NOT how many notes total in the song!)
    */
-  var totalNotesHit:Int;
+  var totalNotesHit:Float;
 
   /**
    * How many notes in the current chart
    */
-  var totalNotes:Int;
+  var totalNotes:Float;
 }

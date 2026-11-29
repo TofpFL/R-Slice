@@ -35,7 +35,7 @@ struct LaneNote {
     uint8_t state = kPending;
     uint16_t type = 0;
     uint16_t stack = 1;  // stacked notes of the file it stands for
-    uint32_t id = 0;     // index of the note in the chart (script note id)
+    uint64_t id = 0;     // index of the note in the chart (script note id)
 };
 
 struct GameEvent {
@@ -47,7 +47,7 @@ struct GameEvent {
     double length = 0;   // sustain length (ms)
     uint8_t flags = 0;
     uint16_t noteType = 0;
-    uint32_t id = 0;
+    uint64_t id = 0;
 };
 
 struct SessionConfig {

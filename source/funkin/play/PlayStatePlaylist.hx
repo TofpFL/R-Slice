@@ -23,7 +23,7 @@ class PlayStatePlaylist
   /**
    * The cumulative score for all the songs in the playlist.
    */
-  public static var campaignScore:Int = 0;
+  public static var campaignScore:Float = 0;
 
   /**
    * The title of this playlist, for example `Week 4` or `Weekend 1`.

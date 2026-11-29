@@ -12,11 +12,11 @@ import funkin.util.MathUtil;
 class TallyCounter extends FlxTypedSpriteGroup<FlxSprite>
 {
   public var curNumber:Float = 0;
-  public var neededNumber:Int = 0;
+  public var neededNumber:Float = 0;
   public var flavour:Int = 0xFFFFFFFF;
   public var align:FlxTextAlign = FlxTextAlign.LEFT;
 
-  public function new(x:Float, y:Float, neededNumber:Int = 0, ?flavour:Int, align:FlxTextAlign = FlxTextAlign.LEFT)
+  public function new(x:Float, y:Float, neededNumber:Float = 0, ?flavour:Int, align:FlxTextAlign = FlxTextAlign.LEFT)
   {
     super(x, y);
 
@@ -39,13 +39,13 @@ class TallyCounter extends FlxTypedSpriteGroup<FlxSprite>
   function drawNumbers()
   {
     var seperatedScore:Array<Int> = [];
-    var tempCombo:Int = Math.round(curNumber);
+    var tempCombo:Float = Math.floor(curNumber + 0.5);
 
     var fullNumberDigits:Int = Std.int(Math.max(1, Math.ceil(MathUtil.logBase(10, neededNumber))));
 
     while (tempCombo != 0)
     {
-      seperatedScore.push(tempCombo % 10);
+      seperatedScore.push(Std.int(tempCombo % 10));
       tempCombo = Math.floor(tempCombo / 10);
     }
 

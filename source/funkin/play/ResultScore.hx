@@ -8,22 +8,22 @@ import flixel.tweens.FlxEase;
 
 class ResultScore extends FlxTypedSpriteGroup<ScoreNum>
 {
-  public var scoreShit(default, set):Int = 0;
+  public var scoreShit(default, set):Float = 0;
   public var scoreStart:Int = 0;
 
-  function set_scoreShit(val):Int
+  function set_scoreShit(val):Float
   {
     if (group == null || group.members == null) return val;
     var loopNum:Int = group.members.length - 1;
-    var dumbNumb = Std.parseInt(Std.string(val));
+    var dumbNumb:Float = Math.floor(val);
     // var prevNum:ScoreNum;
 
-    dumbNumb = Std.int(Math.min(dumbNumb, Math.pow(10, group.members.length) - 1));
+    dumbNumb = Math.min(dumbNumb, Math.pow(10, group.members.length) - 1);
 
     while (dumbNumb > 0)
     {
       scoreStart += 1;
-      group.members[loopNum].finalDigit = dumbNumb % 10;
+      group.members[loopNum].finalDigit = Std.int(dumbNumb % 10);
 
       // var funnyNum = group.members[loopNum];
       // prevNum = group.members[loopNum + 1];
@@ -64,7 +64,7 @@ class ResultScore extends FlxTypedSpriteGroup<ScoreNum>
     }
   }
 
-  public function new(x:Float, y:Float, digitCount:Int, scoreShit:Int = 100)
+  public function new(x:Float, y:Float, digitCount:Int, scoreShit:Float = 100)
   {
     super(x, y);
 
@@ -76,7 +76,7 @@ class ResultScore extends FlxTypedSpriteGroup<ScoreNum>
     this.scoreShit = scoreShit;
   }
 
-  public function updateScore(scoreNew:Int)
+  public function updateScore(scoreNew:Float)
   {
     scoreShit = scoreNew;
   }

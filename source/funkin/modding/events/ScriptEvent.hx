@@ -102,7 +102,7 @@ class NoteScriptEvent extends ScriptEvent
    * The combo count as it is with this event.
    * Will be (combo) on miss events and (combo + 1) on hit events (the stored combo count won't update if the event is cancelled).
    */
-  public var comboCount(default, null):Int;
+  public var comboCount(default, null):Float;
 
   /**
    * Whether to play the record scratch sound (if this event type is `NOTE_MISS`).
@@ -115,7 +115,7 @@ class NoteScriptEvent extends ScriptEvent
    */
   public var healthChange:Float;
 
-  public function new(type:ScriptEventType, note:NoteSprite, healthChange:Float, comboCount:Int = 0, cancelable:Bool = false):Void
+  public function new(type:ScriptEventType, note:NoteSprite, healthChange:Float, comboCount:Float = 0, cancelable:Bool = false):Void
   {
     super(type, cancelable);
     this.note = note;
@@ -158,7 +158,7 @@ class HitNoteScriptEvent extends NoteScriptEvent
    */
   public var doesNotesplash:Bool = false;
 
-  public function new(note:NoteSprite, healthChange:Float, score:Float, judgement:String, isComboBreak:Bool, comboCount:Int = 0, hitDiff:Float = 0,
+  public function new(note:NoteSprite, healthChange:Float, score:Float, judgement:String, isComboBreak:Bool, comboCount:Float = 0, hitDiff:Float = 0,
       doesNotesplash:Bool = false):Void
   {
     super(NOTE_HIT, note, healthChange, comboCount, true);
@@ -257,7 +257,7 @@ class HoldNoteScriptEvent extends NoteScriptEvent
    */
   public var doesNotesplash:Bool = false;
 
-  public function new(type:ScriptEventType, holdNote:SustainTrail, healthChange:Float, score:Float, isComboBreak:Bool, comboCount:Int = 0,
+  public function new(type:ScriptEventType, holdNote:SustainTrail, healthChange:Float, score:Float, isComboBreak:Bool, comboCount:Float = 0,
       cancelable:Bool = false):Void
   {
     super(type, null, healthChange, comboCount, true);
