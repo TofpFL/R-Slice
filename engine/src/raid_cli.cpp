@@ -505,6 +505,36 @@ static int streamtest(const std::string& path) {
         if (bucket[i]) std::printf("  %4zu0-%4zus: %llu\n", i, i, (unsigned long long)bucket[i]);
     return 0;
 }
+
+// stacksums: decode every chunk once and report stack-weighted note totals
+// per side — the values the meta section SHOULD carry (playerNotes /
+// opponentNotes are stack-weighted; one press hits a whole stack).
+static int stacksums(const std::string& path) {
+    raid::Reader rd;
+    std::string err;
+    if (!rd.open(path, err)) { std::printf("open failed: %s\n", err.c_str()); return 1; }
+    const raid::Info& info = rd.info();
+    uint64_t sideP = 0, sideO = 0, events = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < info.chunkCount; ++i) {
+        std::vector<raid::Event> evs;
+        if (!rd.chunkEvents(i, evs, err)) {
+            std::printf("chunk %zu failed: %s\n", i, err.c_str());
+            return 1;
+        }
+        for (const raid::Event& e : evs) {
+            ++events;
+            const uint64_t s = e.stack ? e.stack : 1;
+            if (e.side == 1) sideP += s; else sideO += s;
+        }
+    }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("%s: %llu events -> playerNotes=%llu opponentNotes=%llu (%.1f s)\n",
+                path.c_str(), (unsigned long long)events,
+                (unsigned long long)sideP, (unsigned long long)sideO, secs);
+    rd.close();
+    return 0;
+}
 // slicebench: A/B the reference decoder (Reader::range, whole-chunk decode
 // + LRU) against window-sliced decode (Reader::rangeWindow) through the
 // same 60 Hz / 4 s-lookahead feed loop the game uses.
@@ -2056,6 +2086,7 @@ int main(int argc, char** argv) {
     if (cmd == "window" && argc >= 5) return window(argv[2], argv[3], argv[4]);
     if (cmd == "meta" && argc >= 3) return meta(argv[2]);
     if (cmd == "streamtest" && argc >= 3) return streamtest(argv[2]);
+    if (cmd == "stacksums" && argc >= 3) return stacksums(argv[2]);
     if (cmd == "slicebench" && argc >= 3) return slicebench(argv[2]);
     if (cmd == "eval" && argc >= 5)
         return evalCmd(argv[2], argv[3], argv[4],

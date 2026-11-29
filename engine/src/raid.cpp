@@ -2614,7 +2614,8 @@ bool writeRaidFlp(const std::string& path, const FlpProject& project,
             writeLiteralRel(op, ev->data() + b, e - b, ev->at(b).timeUs, 0, ev->at(b).lane);
             d.ops.raw(op.b.data(), op.b.size());
             for (size_t k = b; k < e; ++k) {
-                if (ev->at(k).side == 1) ++d.sideP; else ++d.sideO;
+                // Stack-weighted: one event stands for `stack` chart notes.
+                if (ev->at(k).side == 1) d.sideP += ev->at(k).stack; else d.sideO += ev->at(k).stack;
             }
             // Canonical dedup: identical literal payloads decode to identical
             // relative event sequences, so they share one pattern-table slot.
@@ -2929,7 +2930,7 @@ bool writeRaidFlp(const std::string& path, const FlpProject& project,
                         blkIdx[n.s] = blk;
                         contrib.emplace_back(n.s, blk);
                     }
-                    if (e.side == 1) ++pNotes; else ++oNotes;
+                    if (e.side == 1) pNotes += e.stack; else oNotes += e.stack;
                     ++take;
                     const size_t nk = n.k + 1;
                     if (nk < st.n1)
