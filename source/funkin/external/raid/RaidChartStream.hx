@@ -210,6 +210,7 @@ class RaidChartStream
 				' ev/s=' + Std.int(rate) +
 				(errStr.length > 0 ? ' ERR=' + errStr : '') +
 				' events=' + Std.int(logicalEvents) +
+				' notes=' + Std.int(chartTotal) +
 				' frame=' + Std.int(frameEmaMs * 10) / 10 + 'ms' +
 				' worst=' + Std.int(frameWorstMs) + 'ms' +
 				' playerPend=' + player.raidPendingCount() +

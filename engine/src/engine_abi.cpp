@@ -82,6 +82,10 @@ struct AbiEngine {
     int64_t fedUs = std::numeric_limits<int64_t>::min() / 4;
     int64_t prefetchUs = 0;
     uint64_t fedEvents = 0;
+    // Stack-weighted counterpart of fedEvents: each Event carries `stack`
+    // merged notes, so the logical note count is sum(stack), not the
+    // physical event count (e.g. 173M events -> 11T notes on e404c).
+    uint64_t fedStack = 0;
 
     // Converted-but-undrained events awaiting the caller's buffer.
     std::vector<GhGameplayEvent> pending;
@@ -274,8 +278,9 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
             std::min(eng.evsBuf.size(), eng.bufPos + kMaxConvert);
         eng.pending.reserve(eng.pending.size() + (stop - eng.bufPos));
         for (; eng.bufPos < stop; ++eng.bufPos) {
-            eng.pending.push_back(
-                convert(eng.evsBuf[eng.bufPos], eng.idxBuf[eng.bufPos]));
+            const Event& ev = eng.evsBuf[eng.bufPos];
+            eng.fedStack += ev.stack ? ev.stack : 1;
+            eng.pending.push_back(convert(ev, eng.idxBuf[eng.bufPos]));
         }
         eng.lastConvertMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - c0).count();
@@ -475,6 +480,8 @@ static size_t enginePollImpl(gh::raid::AbiEngine& eng, GhGameplayEvent* buf,
                notes[eng.jsonCursor].time <= horizon) {
             buf[written++] = gh::raid::convertNote(
                 notes[eng.jsonCursor], eng.jsonCursor);
+            eng.fedStack += notes[eng.jsonCursor].stack
+                ? notes[eng.jsonCursor].stack : 1;
             ++eng.jsonCursor;
         }
         return written;
@@ -557,7 +564,7 @@ int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
         " fed=%lld pend=%zu buf=%zu pos=%zu pump=%.2fms conv=%.2fms"
         " rd=%.1fms em=%.1fms st=%.1fms"
         " leaf=%llu fbA=%llu fbU=%llu fbD=%llu lskip=%llu"
-        " bufcap=%zu pcap=%zu cpat=%llu",
+        " fedstk=%llu bufcap=%zu pcap=%zu cpat=%llu",
         (unsigned long long)hits, (unsigned long long)misses,
         (unsigned long long)decodes, (unsigned long long)bytes,
         (unsigned long long)rd.cachedEvents(),
@@ -570,6 +577,7 @@ int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
         (unsigned long long)es.leafFbUnsorted.load(),
         (unsigned long long)es.leafFbDecode.load(),
         (unsigned long long)es.uniformSkip.load(),
+        (unsigned long long)eng.fedStack,
         eng.evsBuf.capacity(), eng.pending.capacity(),
         (unsigned long long)rd.compiledCacheBytes());
     return n < 0 || size_t(n) >= len ? -1 : 0;
