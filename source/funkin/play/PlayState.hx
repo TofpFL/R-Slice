@@ -1428,7 +1428,9 @@ class PlayState extends MusicBeatSubState
     processSongEvents();
 
     // Handle keybinds.
+    RaidProf.begin("input");
     processInputQueue();
+    RaidProf.end("input");
     if (!isInCutscene && !disableKeys) debugKeyShit();
     if (isInCutscene && !disableKeys) handleCutsceneKeys(elapsed);
 
@@ -3591,6 +3593,8 @@ class PlayState extends MusicBeatSubState
 
   function goodNoteHit(note:NoteSprite, input:PreciseInputEvent):Void
   {
+    RaidProf.begin("ghit");
+    RaidProf.count("ghit");
     // Calculate the input latency (do this as late as possible).
     // trace('Compare: ${PreciseInputManager.getCurrentTimestamp()} - ${input.timestamp}');
     var inputLatencyNs:Int64 = PreciseInputManager.getCurrentTimestamp() - input.timestamp;
@@ -3650,6 +3654,7 @@ class PlayState extends MusicBeatSubState
       applyScore(event.score, event.judgement, event.healthChange, event.isComboBreak, stack);
       popUpScore(event.judgement);
     }
+    RaidProf.end("ghit");
   }
 
   /**
