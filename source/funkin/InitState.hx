@@ -480,7 +480,7 @@ class InitState extends FlxState
       {
         // .raid charts stream notes through the RAID engine; audio,
         // stage and characters come from the donor song's assets.
-        var raidSong:funkin.play.song.Song = funkin.external.raid.RaidChartStream.createSong(cliSongPath, 'tutorial');
+        var raidSong:funkin.play.song.Song = funkin.external.raid.RaidChartStream.createSong(cliSongPath, Sys.getEnv("RAID_SONG_ID") ?? 'tutorial');
         LoadingState.loadPlayState({
           targetSong: raidSong,
           targetDifficulty: funkin.util.Constants.DEFAULT_DIFFICULTY,
