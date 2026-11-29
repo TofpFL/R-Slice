@@ -583,6 +583,7 @@ class PlayState extends MusicBeatSubState
   var lastHudMissed:Float = -1;
   var lastHudPlayerTotal:Float = -1;
   var lastHudOpponentTotal:Float = -1;
+  var noteHudWarned:Bool = false;
 
   /**
    * The bar which displays the player's health.
@@ -3068,7 +3069,8 @@ class PlayState extends MusicBeatSubState
    */
   static function formatNoteCount(v:Float):String
   {
-    if (v <= 0) return '0';
+    // !(v > 0) also rejects NaN — Std.int(NaN) would print INT_MIN garbage.
+    if (!(v > 0)) return '0';
     var n:Float = Math.floor(v);
     var groups:Array<String> = [];
     while (n >= 1000)
@@ -3101,6 +3103,13 @@ class PlayState extends MusicBeatSubState
     final pHit:Float = playerNotesHit;
     final oHit:Float = opponentNotesHit;
     final missed:Float = Highscore.tallies.missed;
+    if (!noteHudWarned
+      && (!(pHit >= 0) || !(oHit >= 0) || !(missed >= 0)
+        || !(hudPlayerTotal >= 0) || !(hudOpponentTotal >= 0)))
+    {
+      noteHudWarned = true;
+      trace('NOTE-HUD non-finite counter: pHit=$pHit oHit=$oHit missed=$missed pTotal=$hudPlayerTotal oTotal=$hudOpponentTotal');
+    }
     if (pHit == lastHudPlayerHit && oHit == lastHudOpponentHit
       && missed == lastHudMissed && hudPlayerTotal == lastHudPlayerTotal
       && hudOpponentTotal == lastHudOpponentTotal)
