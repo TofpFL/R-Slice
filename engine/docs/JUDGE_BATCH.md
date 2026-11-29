@@ -1,7 +1,9 @@
 # RaidNoteJudge — Batch SoA Resolution Architecture
 
-Status: **proposal + benchmark** (pre-implementation). Benchmark harness:
-`engine/tests/judge_bench.cpp` (`g++ -O2 -o judge_bench judge_bench.cpp`).
+Status: **Phase A implemented** (`RaidNoteJudge.batchResolve` +
+`PlayState.raidJudgeRun`, `RAID_JUDGE_STRICT=1` escape hatch).
+Benchmark harness: `engine/tests/judge_bench.cpp`
+(`g++ -O2 -o judge_bench judge_bench.cpp`).
 
 ## 1. Problem statement
 
@@ -86,10 +88,12 @@ Due records resolve deterministically:
   botplay): outcome is always **hit at t**. Aggregate `Σstack` per
   contiguous run → one batched effect application.
 - **Controlled side** past window: outcome is always **miss**. Aggregate
-  `Σstack` → one batched miss application (`tallies.missed += Σstack`,
-  `combo = 0`, `songScore += missScore × Σstack`, health penalty applied
-  once with the summed value — identical totals to per-note application,
-  one frame earlier).
+  `Σstack` per run → one batched miss application
+  (`tallies.missed += Σstack`, `combo = 0`,
+  `songScore += missScore × Σstack`, health applied `nEvents` times —
+  vanilla applies it once per sprite, i.e. once per record, so the
+  sequential `health += healthChange` loop is bit-identical when
+  scripts do not modify `healthChange`).
 
 Contiguous-run boundaries: split aggregates when `Δt > 1 ms` or direction
 changes, preserving ordering and giving script-event sampling natural
@@ -104,7 +108,7 @@ The per-note effects that must survive, mapped to batch equivalents:
 | `playerNotesHit`/`opponentNotesHit` += stack | `Strumline.hitNote` | `+= runStack` — exact |
 | `Highscore.tallies.*` (sick/good/bad/missed/combo/maxCombo/totalNotesHit) | `applyScore` | `applyScore` once per run with `stack = runStack` — tallies are linear in stack, **bit-identical sums** |
 | `songScore` | `+= score × stack` | `+= score × runStack` — identical |
-| health | per-note `healthChange` | summed once per run — identical total, applied earlier |
+| health | per-note `healthChange` (once per sprite) | `health += healthChange` × `nEvents` per run — identical sequence when scripts don't mutate the event |
 | popups/combo meter | per-note | throttled to run boundaries (visual only) |
 | `HitNoteScriptEvent`/`NoteScriptEvent` | per-note, carries `NoteSprite` | **cannot** fire per-note at this rate — see 3.5 |
 | character sing anims, note splashes, strum confirms | per-note via sprite | cosmetic budget (3.4) |
@@ -184,7 +188,7 @@ flagged explicitly because the alternative (never resolving) is worse.
 |---|---|
 | Deterministic ordering | resolveCursor is monotonic over time-sorted records; aggregates are sums (commutative); run boundaries deterministic |
 | Human hit-window semantics | pending-input path untouched — `getPendingMayHit`, on-demand `materialize`, `goodNoteHit` all identical |
-| Scoring/accuracy/combo/health/stack | tallies & score are linear in stack → run aggregates are **bit-identical**; health summed once per run (same total) |
+| Scoring/accuracy/combo/health/stack | tallies & score are linear in stack with Float accumulators (exact to 2^53) → run aggregates are **bit-identical**; health applied once per record in vanilla order |
 | Script callbacks/gameplay events | representative-per-run dispatch + `RAID_JUDGE_STRICT` escape hatch — **the one approximated area**, bounded and flagged |
 | Never silently discard | resolution is total — every due record resolves or stays pending; `lost` becomes structurally impossible (no materialize gate on resolution) |
 | Seek/replay determinism | cursor reset on seek; aggregates recomputed identically |
@@ -202,12 +206,14 @@ fix is still required: even a perfect feed hits the 512-sprite wall.
 
 ## 6. Rollout plan
 
-1. **Phase A (this change)**: batch resolve pass + aggregated outcomes +
-   cosmetic materialize budget + strict-mode flag. Tap notes only;
-   holds/compare unchanged.
-2. **Phase B**: benchmark in-game on E404C (`RAID_PROFILE=1`) at 30K /
-   300K / 1.3M due-rates vs. `judge_bench` predictions; tune run-boundary
-   and cosmetic budget.
+1. **Phase A (implemented)**: `batchResolve` SoA pass +
+   `PlayState.raidJudgeRun` aggregated outcomes + `RAID_JUDGE_STRICT=1`
+   per-note fallback. Tap notes only; holds/compare/human-hit-window
+   paths unchanged. `RAID_JUDGE_EVENTS` (default 256) caps script-event
+   dispatch per frame across both strumlines.
+2. **Phase B**: in-game benchmark on E404C (`RAID_PROFILE=1`) —
+   before/after `jscan`/`jres`/`jmat` counters, backlog (`pend`),
+   frame percentiles; tune `RUN_GAP_MS` / event budget.
 3. **Phase C**: hold-note batch path if density audit shows holds matter;
    native scan offload only if Phase B profiling demands it.
 4. **Phase D**: stream-side decode/convert batching (separate workstream).

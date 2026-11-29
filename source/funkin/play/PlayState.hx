@@ -3215,6 +3215,7 @@ class PlayState extends MusicBeatSubState
     // RAID judgement engine: materialize sprites for records whose
     // judgement is due (auto-hit or miss) before the sprite loops run.
     RaidProf.begin("judge");
+    raidEventBudget = JUDGE_EVENTS_PER_TICK;
     playerStrumline.raidJudge?.tick(songPosition, !isBotPlayMode);
     opponentStrumline.raidJudge?.tick(songPosition, false);
     RaidProf.end("judge");
@@ -3790,6 +3791,107 @@ class PlayState extends MusicBeatSubState
   /**
      * Handles applying health, score, and ratings.
      */
+  /**
+   * Script events dispatched by aggregated judge runs remaining this
+   * frame (both strumlines share the budget). Reset in processNotes.
+   */
+  var raidEventBudget:Int = 0;
+  /** Max representative script events per frame across both judges. */
+  public static var JUDGE_EVENTS_PER_TICK:Int =
+    Std.parseInt(Sys.getEnv("RAID_JUDGE_EVENTS") ?? "256") ?? 256;
+
+  /**
+   * Aggregated judge resolution for `.raid` charts — see
+   * engine/docs/JUDGE_BATCH.md. RaidNoteJudge calls this once per
+   * contiguous same-direction run of due records instead of materializing
+   * a sprite per note.
+   *
+   * Bit-identical guarantees: tallies, combo, maxCombo and songScore are
+   * stack-linear with integer-exact scoring and all accumulators are
+   * Float (exact to 2^53), so run aggregates equal the sum of per-note
+   * applyScore calls bit-for-bit. Health is applied once per event —
+   * vanilla applies it once per sprite, i.e. once per record — as a
+   * sequential `health += healthChange` loop, matching vanilla's
+   * accumulation order exactly when scripts do not modify healthChange.
+   *
+   * Documented approximations (see JUDGE_BATCH.md):
+   * - HitNoteScriptEvent/NoteScriptEvent fire once per run (bounded by
+   *   raidEventBudget) with a probe sprite, not once per note.
+   * - eventCanceled cancels the whole run, not just one note.
+   * - Scripts that mutate event fields per-note (score, healthChange,
+   *   playSound) see only the representative event's values.
+   * - playSound/vocals side-effects fire once per run, not per note.
+   * - onNoteIncoming does not fire for batch-resolved records.
+   * RAID_JUDGE_STRICT=1 restores fully per-note semantics.
+   */
+  public function raidJudgeRun(strumline:Strumline, isControlled:Bool, time:Float, dir:Int, data:Int, stackSum:Float, nEvents:Int, uid:Float):Void
+  {
+    if (stackSum <= 0) return;
+    var isPlayerSide:Bool = playerStrumline == strumline;
+    var probe:Null<NoteSprite> = null;
+    var healthChange:Float = Constants.HEALTH_MISS_PENALTY;
+    var playSound:Bool = true;
+
+    if (raidEventBudget > 0)
+    {
+      raidEventBudget--;
+      probe = strumline.buildDirProbeSprite(dir);
+      var snd:SongNoteData = new SongNoteData(time, data, 0, "");
+      snd.stack = Std.int(Math.min(stackSum, 2000000000));
+      snd.raidUid = uid;
+      probe.noteData = snd;
+      if (isControlled)
+      {
+        var event:NoteScriptEvent = new NoteScriptEvent(NOTE_MISS, probe,
+          Constants.HEALTH_MISS_PENALTY, Highscore.tallies.combo, true);
+        dispatchEvent(event);
+        if (event.eventCanceled) return;
+        healthChange = event.healthChange;
+        playSound = event.playSound;
+      }
+      else
+      {
+        // Same arguments the sprite path uses for auto-side hits.
+        var event:HitNoteScriptEvent = new HitNoteScriptEvent(probe, 0.0, 0,
+          'perfect', false, 0);
+        dispatchEvent(event);
+        if (event.eventCanceled) return;
+      }
+    }
+
+    if (isControlled)
+    {
+      // Miss run — identical totals to per-note applyScore('miss') calls.
+      Highscore.tallies.missed += stackSum;
+      if (Highscore.tallies.combo >= 10) comboPopUps.displayCombo(0);
+      Highscore.tallies.combo = 0;
+      songScore += Scoring.getMissScore() * stackSum;
+      if (healthChange != 0)
+        for (k in 0...nEvents) health += healthChange;
+      if (playSound)
+      {
+        var tempVocals:Bool = currentStage != null && currentStage.getBoyfriend()?.tempVocals;
+        if (vocals != null && !tempVocals) vocals.playerVolume = 0;
+        FunkinSound.playOnce(Paths.soundRandom('missnote', 1, 3), FlxG.random.float(0.5, 0.6));
+      }
+    }
+    else
+    {
+      // Auto-hit run — identical to the sprite path's hitNote(): note
+      // counter only, no score/tallies (auto sides never score).
+      if (isPlayerSide) playerNotesHit += stackSum;
+      else opponentNotesHit += stackSum;
+      // Same side-effects the sprite path performs once per note;
+      // batched to once per run (idempotent volume/strum state).
+      if (vocals != null && vocals.legacyVoiceSystem)
+      {
+        if (vocals.legacyVoiceUsesPlayer) vocals.playerVolume = playerVocalsVolume;
+        else vocals.opponentVolume = opponentVocalsVolume;
+      }
+      strumline.playConfirm(Strumline.DIRECTIONS[dir % Strumline.KEY_COUNT]);
+    }
+  }
+
   function applyScore(score:Float, daRating:String, healthChange:Float, isComboBreak:Bool, stack:Int = 1)
   {
     switch (daRating)

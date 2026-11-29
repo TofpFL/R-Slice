@@ -1,6 +1,7 @@
 package funkin.external.raid;
 
 import funkin.data.song.SongData.SongNoteData;
+import funkin.play.PlayState;
 import funkin.play.notes.NoteSprite;
 import funkin.play.notes.Strumline;
 import funkin.util.Constants;
@@ -62,6 +63,32 @@ class RaidNoteJudge
 	/** Max NoteSprites materialized per `tick()` call. */
 	static inline var MAX_MATERIALIZE_PER_TICK:Int = 512;
 
+	/**
+	 * `RAID_JUDGE_STRICT=1` restores the legacy per-note sprite path:
+	 * every due record materializes a NoteSprite (bounded by
+	 * MAX_MATERIALIZE_PER_TICK) and is judged by the vanilla sprite loops,
+	 * preserving per-note script events exactly. Default mode resolves
+	 * records in aggregate runs — see engine/docs/JUDGE_BATCH.md.
+	 */
+	public static var STRICT:Bool = Sys.getEnv("RAID_JUDGE_STRICT") != null;
+
+	/** True while the batch resolver owns this judge (set per tick). */
+	var batchActive:Bool = false;
+
+	// Run aggregation state — reused across ticks, no per-run allocation.
+	// runStack is Float (exact to 2^53) so trillion-note stack sums cannot
+	// overflow the way a 32-bit Int accumulator would.
+	var runActive:Bool = false;
+	var runTime:Float = 0;
+	var runDir:Int = 0;
+	var runData:Int = 0;
+	var runUid:Float = 0;
+	var runStack:Float = 0;
+	var runEvents:Int = 0;
+
+	/** Same-direction run boundary: gap larger than this starts a run. */
+	static inline var RUN_GAP_MS:Float = 10.0;
+
 	public var compareMode:Bool = false;
 
 	// Comparison-mode counters (logged periodically).
@@ -89,6 +116,11 @@ class RaidNoteJudge
 		head = 0;
 		scanCursor = 0;
 		lastTickPos = -1e30;
+		batchActive = false;
+		runActive = false;
+		runStack = 0;
+		runEvents = 0;
+		runUid = 0;
 		predHits = predMisses = actHits = actMisses = mismatches = 0;
 		lastLogPos = -999999;
 	}
@@ -237,10 +269,24 @@ class RaidNoteJudge
 			return;
 		}
 
-		var count:Int = datas.length;
 		// Backward seek invalidates the cursor — re-evaluate from head.
 		if (songPosition < lastTickPos) scanCursor = head;
 		lastTickPos = songPosition;
+
+		batchActive = !STRICT;
+		if (batchActive) batchResolve(songPosition, isControlled);
+		else legacyTick(songPosition, isControlled);
+		compact(songPosition);
+	}
+
+	/**
+	 * Legacy resolution: materialize sprites for due records under a
+	 * per-tick budget; unmaterialized records can expire unresolved in
+	 * `compact` (the E404C silence bug). Used when RAID_JUDGE_STRICT=1.
+	 */
+	function legacyTick(songPosition:Float, isControlled:Bool):Void
+	{
+		var count:Int = datas.length;
 		var scannedFrom:Int = scanCursor;
 		var missEdge:Float = Constants.HIT_WINDOW_MS;
 		// Bound sprite construction per tick. Dense charts can put tens of
@@ -270,7 +316,81 @@ class RaidNoteJudge
 		}
 		scanCursor = i;
 		RaidProf.count("jscan", scanCursor - scannedFrom);
-		compact(songPosition);
+	}
+
+	/**
+	 * Batch resolution: every due record is resolved analytically — no
+	 * sprite, no SongNoteData — and contiguous same-direction runs are
+	 * aggregated into a single PlayState callback. Tallies/score/combo are
+	 * linear in `stack`, so run aggregates are bit-identical to per-note
+	 * processing; health is applied per event. See JUDGE_BATCH.md.
+	 */
+	function batchResolve(songPosition:Float, isControlled:Bool):Void
+	{
+		var count:Int = datas.length;
+		var scannedFrom:Int = scanCursor;
+		var missEdge:Float = Constants.HIT_WINDOW_MS;
+		var i:Int = scanCursor;
+		while (i < count)
+		{
+			var t:Float = times[i];
+			var due:Bool = isControlled
+				? songPosition > t + missEdge
+				: songPosition >= t;
+			if (!due) break; // times sorted — nothing later can be due
+			if (sprites[i] != null)
+			{
+				// Sprite-owned record (input hit, hold path): the sprite
+				// loops own its outcome. Run boundary to preserve order.
+				flushRun(isControlled);
+				i++;
+				continue;
+			}
+			var d:Int = dirAt(i);
+			// Runs break on direction change or a time gap so the
+			// representative script event stays meaningful. Flushes are
+			// unbounded — tallies must stay exact — but PlayState caps
+			// actual script-event dispatch via raidEventBudget.
+			if (runActive && (d != runDir || t - runTime > RUN_GAP_MS))
+				flushRun(isControlled);
+			if (!runActive)
+			{
+				runActive = true;
+				runTime = t;
+				runDir = d;
+				runData = pdata[i];
+				runUid = puid[i];
+			}
+			var s:Int = pstack[i];
+			runStack += s > 0 ? s : 1;
+			runEvents++;
+			i++;
+		}
+		flushRun(isControlled);
+		scanCursor = i;
+		RaidProf.count("jscan", scanCursor - scannedFrom);
+		RaidProf.count("jres", scanCursor - scannedFrom);
+	}
+
+	/**
+	 * Apply the open run's aggregate outcome via PlayState. Runs are
+	 * flushed in record (time) order; sprite-owned records force a flush
+	 * first so aggregated effects never reorder around sprite-judged ones.
+	 */
+	function flushRun(isControlled:Bool):Void
+	{
+		if (!runActive) return;
+		runActive = false;
+		var stackSum:Float = runStack;
+		var nEvents:Int = runEvents;
+		var uid:Float = runUid;
+		runStack = 0;
+		runEvents = 0;
+		if (stackSum <= 0) return;
+		var ps:PlayState = PlayState.instance;
+		if (ps != null)
+			ps.raidJudgeRun(strumline, isControlled, runTime, runDir,
+				runData, stackSum, nEvents, uid);
 	}
 
 	function compact(songPosition:Float):Void
@@ -288,6 +408,11 @@ class RaidNoteJudge
 		var retireJudged:Bool = !compareMode;
 		while (head < count)
 		{
+			// Batch mode: every record below scanCursor is resolved —
+			// either aggregated sprite-free or skipped as sprite-owned
+			// (whose sprite the vanilla loops judge independently). They
+			// retire immediately instead of lingering for travelMs.
+			if (batchActive && head < scanCursor) { head++; continue; }
 			if (times[head] < songPosition - travel) { head++; continue; }
 			if (retireJudged)
 			{
