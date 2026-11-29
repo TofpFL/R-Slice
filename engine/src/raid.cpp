@@ -3088,6 +3088,23 @@ struct Reader::Impl {
     // from pattern expansion from cache maintenance in pump profiles.
     std::atomic<uint64_t> phReadNs_{0}, phEmitNs_{0}, phStoreNs_{0};
 
+    // In-flight decode registry: chunk index -> shared state. Lets a
+    // cache-miss caller wait briefly for a decode a prefetch worker is
+    // already running instead of paying for a second synchronous decode.
+    // Without it the pump and a worker race on the same chunk: the
+    // worker's result is discarded by the post-decode cacheFind, the
+    // insert rate doubles, and the LRU window in song-time halves —
+    // prefetched chunks get evicted right before use (the E404C
+    // double-decode thrash: em≈stream, workers idle, misses≈decodes).
+    struct Inflight {
+        std::mutex m;
+        std::condition_variable cv;
+        bool done = false;
+        bool ok = false;
+    };
+    std::mutex inflightMutex_;
+    std::unordered_map<uint32_t, std::shared_ptr<Inflight>> inflight_;
+
     Semaphore decSem_;
     int decTotal_ = 2;
     uint64_t memBudget_ = 128ull << 20;   // default 128 MiB
@@ -3519,6 +3536,45 @@ struct Reader::Impl {
         return true;
     }
 
+    // In-flight decode coordination. inflightTryClaim returns the state
+    // the caller now owns (publish with inflightFinish), or nullptr when
+    // another decode of the same chunk is already running. waitInflight
+    // blocks up to `ms` for that decode; callers re-check the cache after
+    // a successful wait. inflightMutex_ is never held with cacheMutex_.
+    std::shared_ptr<Inflight> inflightTryClaim(size_t i) {
+        std::lock_guard<std::mutex> lk(inflightMutex_);
+        auto& slot = inflight_[uint32_t(i)];
+        if (slot) return nullptr;
+        slot = std::make_shared<Inflight>();
+        return slot;
+    }
+    void inflightFinish(size_t i, const std::shared_ptr<Inflight>& f,
+                        bool ok) {
+        {
+            std::lock_guard<std::mutex> lk(f->m);
+            f->ok = ok;
+            f->done = true;
+        }
+        f->cv.notify_all();
+        std::lock_guard<std::mutex> lk(inflightMutex_);
+        auto it = inflight_.find(uint32_t(i));
+        if (it != inflight_.end() && it->second == f) inflight_.erase(it);
+    }
+    bool waitInflight(size_t i, int ms) {
+        std::shared_ptr<Inflight> f;
+        {
+            std::lock_guard<std::mutex> lk(inflightMutex_);
+            auto it = inflight_.find(uint32_t(i));
+            if (it == inflight_.end()) return false;
+            f = it->second;
+        }
+        std::unique_lock<std::mutex> lk(f->m);
+        if (!f->cv.wait_for(lk, std::chrono::milliseconds(ms),
+                            [&] { return f->done; }))
+            return false;
+        return f->ok;
+    }
+
     // cacheMutex_ must be held. cacheFind is O(1); cacheStore keeps the
     // LRU bounded by event count (the entry ceiling is generous — the
     // event budget is the real memory bound; a small entry cap defeats
@@ -3591,27 +3647,37 @@ struct Reader::Impl {
         // other resident chunk and still not be cacheable in practice —
         // skip the wasted decode; rangeWindow slices it on demand instead.
         if (chunks_[i].expanded > cacheCapEvents_) return true;
-        {
-            std::lock_guard<std::mutex> lk(cacheMutex_);
-            if (Cached* hit = cacheFind(i)) {
-                hit->stamp = ++cacheStamp_;
-                cacheHits_.fetch_add(1, std::memory_order_relaxed);
-                return true;
+        std::shared_ptr<Inflight> st;
+        for (int attempt = 0; attempt < 3 && !st; ++attempt) {
+            {
+                std::lock_guard<std::mutex> lk(cacheMutex_);
+                if (Cached* hit = cacheFind(i)) {
+                    hit->stamp = ++cacheStamp_;
+                    cacheHits_.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
             }
+            st = inflightTryClaim(i);
+            // Another decode owns this chunk (typically the pump's
+            // synchronous fallback): wait for it, then re-check the
+            // cache. Prefetch is not latency-critical, so the budget is
+            // generous; three attempts bound the total wait.
+            if (!st) waitInflight(i, 120);
         }
+        if (!st) return true;  // decode owned elsewhere; nothing left to warm
         Cached c;
         c.index = i;
         c.stamp = ++cacheStamp_;
         cacheMisses_.fetch_add(1, std::memory_order_relaxed);
         chunkDecodes_.fetch_add(1, std::memory_order_relaxed);
         bytesDecoded_.fetch_add(chunks_[i].rawSize, std::memory_order_relaxed);
-        if (!decodeChunk(chunks_[i], c.events, err)) return false;
-        {
+        const bool ok = decodeChunk(chunks_[i], c.events, err);
+        if (ok) {
             std::lock_guard<std::mutex> lk(cacheMutex_);
-            if (cacheFind(i)) return true;
-            cacheStore(std::move(c));
+            if (!cacheFind(i)) cacheStore(std::move(c));
         }
-        return true;
+        inflightFinish(i, st, ok);
+        return ok;
     }
 
     // Decodes chunk i and appends only the events inside [startUs, endUs)
@@ -3622,29 +3688,52 @@ struct Reader::Impl {
                     std::string& err) {
         if (i >= chunks_.size()) { err = "chunk index out of range"; return false; }
         const uint64_t base = chunks_[i].firstEvent;
+        auto emitCached = [&](Cached* hit) {
+            for (size_t k = 0; k < hit->events.size(); ++k) {
+                const Event& e = hit->events[k];
+                if (e.timeUs >= endUs) break;
+                if (e.timeUs >= startUs) {
+                    out.push_back(e);
+                    if (indices) indices->push_back(base + k);
+                }
+            }
+            hit->stamp = ++cacheStamp_;
+            cacheHits_.fetch_add(1, std::memory_order_relaxed);
+        };
         {
             std::lock_guard<std::mutex> lk(cacheMutex_);
             if (Cached* hit = cacheFind(i)) {
-                for (size_t k = 0; k < hit->events.size(); ++k) {
-                    const Event& e = hit->events[k];
-                    if (e.timeUs >= endUs) break;
-                    if (e.timeUs >= startUs) {
-                        out.push_back(e);
-                        if (indices) indices->push_back(base + k);
-                    }
-                }
-                hit->stamp = ++cacheStamp_;
-                cacheHits_.fetch_add(1, std::memory_order_relaxed);
+                emitCached(hit);
                 return true;
             }
         }
+        // A prefetch worker may already be decoding this chunk — wait
+        // briefly for it instead of decoding a second copy on this
+        // thread. This is the pump path: the wait budget is small
+        // because frame time is at stake; on timeout we decode
+        // synchronously exactly as before.
+        if (waitInflight(i, 5)) {
+            std::lock_guard<std::mutex> lk(cacheMutex_);
+            if (Cached* hit = cacheFind(i)) {
+                emitCached(hit);
+                return true;
+            }
+        }
+        // Claim the decode so concurrent warmChunk callers wait on us
+        // rather than duplicating it. nullptr means another (timed-out)
+        // decode still owns the slot — decode anyway, unregistered.
+        const std::shared_ptr<Inflight> st = inflightTryClaim(i);
         Cached c;
         c.index = i;
         c.stamp = ++cacheStamp_;
         cacheMisses_.fetch_add(1, std::memory_order_relaxed);
         chunkDecodes_.fetch_add(1, std::memory_order_relaxed);
         bytesDecoded_.fetch_add(chunks_[i].rawSize, std::memory_order_relaxed);
-        if (!decodeChunk(chunks_[i], c.events, err)) return false;
+        const bool ok = decodeChunk(chunks_[i], c.events, err);
+        if (!ok) {
+            if (st) inflightFinish(i, st, false);
+            return false;
+        }
         for (size_t k = 0; k < c.events.size(); ++k) {
             const Event& e = c.events[k];
             if (e.timeUs >= endUs) break;
@@ -3655,9 +3744,9 @@ struct Reader::Impl {
         }
         {
             std::lock_guard<std::mutex> lk(cacheMutex_);
-            if (cacheFind(i)) return true;  // another thread cached it
-            cacheStore(std::move(c));
+            if (!cacheFind(i)) cacheStore(std::move(c));
         }
+        if (st) inflightFinish(i, st, true);
         return true;
     }
 
