@@ -774,4 +774,9 @@ class Preferences
   public static var botPlayText(get, set):String;
   static function get_botPlayText():String return Save?.instance?.options?.botPlayText ?? 'BOTPLAY';
   static function set_botPlayText(v:String):String { var s:Save = Save.instance; s.options.botPlayText = v; Save.system.flush(); return v; }
+
+  /** Showcase Performance: Bot Play variant for demonstrating dense charts. Scores are invalidated. @default `false` */
+  public static var showcasePerformance(get, set):Bool;
+  static function get_showcasePerformance():Bool return Save?.instance?.options?.showcasePerformance ?? false;
+  static function set_showcasePerformance(v:Bool):Bool { var s:Save = Save.instance; s.options.showcasePerformance = v; Save.system.flush(); return v; }
 }

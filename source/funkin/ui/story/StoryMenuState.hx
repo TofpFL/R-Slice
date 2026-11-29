@@ -622,7 +622,8 @@ class StoryMenuState extends MusicBeatState
           targetSong: targetSong,
           targetDifficulty: PlayStatePlaylist.campaignDifficulty,
           targetVariation: targetVariation,
-          botPlayMode: Preferences.botPlay
+          botPlayMode: Preferences.botPlay,
+          showcasePerformance: Preferences.showcasePerformance
         }, true);
       });
     });

@@ -2819,6 +2819,7 @@ class FreeplayState extends MusicBeatSubState
           #else
           botPlayMode: Preferences.botPlay,
           #end
+          showcasePerformance: Preferences.showcasePerformance,
           // TODO: Make these an option! It's currently only accessible via chart editor.
           // startTimestamp: 0.0,
           // playbackRate: 0.5,

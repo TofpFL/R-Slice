@@ -133,6 +133,12 @@ typedef PlayStateParams =
    */
   ?botPlayMode:Bool,
   /**
+   * Whether the song should start in Showcase Performance mode (Bot Play
+   * with a showcase presentation). Implies Bot Play.
+   * @default `false`
+   */
+  ?showcasePerformance:Bool,
+  /**
    * Whether the results screen should show up before returning to the chart editor.
    * @default `false`
    */
@@ -406,6 +412,7 @@ class PlayState extends MusicBeatSubState
    * If true, player will not gain or lose score from notes.
    */
   public var isBotPlayMode:Bool = false;
+  public var isShowcasePerformance:Bool = false;
 
   /**
    * Whether the results screen should show up before returning to the chart editor.
@@ -816,8 +823,9 @@ class PlayState extends MusicBeatSubState
     if (params.targetVariation != null) currentVariation = params.targetVariation;
     if (params.targetInstrumental != null) currentInstrumental = params.targetInstrumental;
     isPracticeMode = params.practiceMode ?? false;
-    isBotPlayMode = params.botPlayMode ?? false;
-    trace('[RAID] PlayState isBotPlayMode=' + isBotPlayMode);
+    isShowcasePerformance = params.showcasePerformance ?? false;
+    isBotPlayMode = (params.botPlayMode ?? false) || isShowcasePerformance;
+    trace('[RAID] PlayState isBotPlayMode=' + isBotPlayMode + ' showcase=' + isShowcasePerformance);
     isPlaytestResults = params.playtestResults ?? false;
     isMinimalMode = params.minimalMode ?? false;
     startTimestamp = params.startTimestamp ?? 0.0;
@@ -3015,7 +3023,9 @@ class PlayState extends MusicBeatSubState
     botPlayText.visible = showBotPlay || showPractice;
     if (!botPlayText.visible) return;
 
-    final label:String = showBotPlay ? Preferences.botPlayText : 'Practice Mode';
+    final label:String = showBotPlay
+      ? (isShowcasePerformance ? 'SHOWCASE' : Preferences.botPlayText)
+      : 'Practice Mode';
     if (label != lastBotPlayLabel)
     {
       botPlayText.text = label;

@@ -1300,6 +1300,8 @@ typedef SaveDataOptions =
   var ?botPlay:Bool;
   /** Text shown during Bot Play. @default `'BOTPLAY'` */
   var ?botPlayText:String;
+  /** Showcase Performance: like Bot Play, but presented as a showcase mode. Scores are invalidated. @default `false` */
+  var ?showcasePerformance:Bool;
 }
 
 typedef PlayerControlData =

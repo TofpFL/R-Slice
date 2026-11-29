@@ -250,6 +250,10 @@ class PreferencesMenu extends Page<OptionsState.OptionsMenuPageName>
     {
       Preferences.botPlay = value;
     }, Preferences.botPlay);
+    createPrefItemCheckbox('Showcase Performance', 'When enabled, the player hits every note perfectly like Bot Play, presented as a showcase. Scores are invalidated.', function(value:Bool):Void
+    {
+      Preferences.showcasePerformance = value;
+    }, Preferences.showcasePerformance);
     createPrefItemCheckbox('Middle Scroll', 'When enabled, notes move toward the middle of the screen instead of the strumline.', function(value:Bool):Void
     {
       Preferences.middleScroll = value;
