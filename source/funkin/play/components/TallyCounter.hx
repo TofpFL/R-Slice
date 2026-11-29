@@ -39,14 +39,14 @@ class TallyCounter extends FlxTypedSpriteGroup<FlxSprite>
   function drawNumbers()
   {
     var seperatedScore:Array<Int> = [];
-    var tempCombo:Float = Math.floor(curNumber + 0.5);
+    var tempCombo:Float = Math.ffloor(curNumber + 0.5);
 
     var fullNumberDigits:Int = Std.int(Math.max(1, Math.ceil(MathUtil.logBase(10, neededNumber))));
 
     while (tempCombo != 0)
     {
       seperatedScore.push(Std.int(tempCombo % 10));
-      tempCombo = Math.floor(tempCombo / 10);
+      tempCombo = Math.ffloor(tempCombo / 10);
     }
 
     if (seperatedScore.length == 0) seperatedScore.push(0);

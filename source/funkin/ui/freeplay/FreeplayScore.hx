@@ -12,7 +12,7 @@ class FreeplayScore extends FlxTypedSpriteGroup<ScoreNum>
   {
     if (group == null || group.members == null) return val;
 
-    var dumbNumb:Float = Math.floor(val);
+    var dumbNumb:Float = Math.ffloor(val);
     dumbNumb = Math.min(dumbNumb, Math.pow(10, group.members.length) - 1);
 
     var loopNum:Int = group.members.length - 1;
@@ -21,7 +21,7 @@ class FreeplayScore extends FlxTypedSpriteGroup<ScoreNum>
     {
       group.members[loopNum].digit = Std.int(dumbNumb % 10);
 
-      dumbNumb = Math.floor(dumbNumb / 10);
+      dumbNumb = Math.ffloor(dumbNumb / 10);
       loopNum--;
     }
 

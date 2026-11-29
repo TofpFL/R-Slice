@@ -584,6 +584,8 @@ class PlayState extends MusicBeatSubState
   var lastHudPlayerTotal:Float = -1;
   var lastHudOpponentTotal:Float = -1;
   var noteHudWarned:Bool = false;
+  var noteHudDumped:Bool = false;
+  var noteHudStringsDumped:Bool = false;
 
   /**
    * The bar which displays the player's health.
@@ -3071,13 +3073,15 @@ class PlayState extends MusicBeatSubState
   {
     // !(v > 0) also rejects NaN — Std.int(NaN) would print INT_MIN garbage.
     if (!(v > 0)) return '0';
-    var n:Float = Math.floor(v);
+    // Math.ffloor, not Math.floor: floor() returns Int (32-bit) and wraps
+    // trillion-note totals to negative before the digit loop ever runs.
+    var n:Float = Math.ffloor(v);
     var groups:Array<String> = [];
     while (n >= 1000)
     {
       var chunk:Int = Std.int(n % 1000);
       groups.push(chunk < 10 ? '00${chunk}' : chunk < 100 ? '0${chunk}' : '' + chunk);
-      n = Math.floor(n / 1000);
+      n = Math.ffloor(n / 1000);
     }
     groups.push('' + Std.int(n));
     groups.reverse();
@@ -3103,6 +3107,13 @@ class PlayState extends MusicBeatSubState
     final pHit:Float = playerNotesHit;
     final oHit:Float = opponentNotesHit;
     final missed:Float = Highscore.tallies.missed;
+    // One-shot raw dump so Int32-wrap display bugs are diagnosable from
+    // the log: prints the exact Float values behind the HUD counters.
+    if (!noteHudDumped && (hudPlayerTotal > 0 || hudOpponentTotal > 0))
+    {
+      noteHudDumped = true;
+      trace('NOTE-HUD totals: pHit=$pHit oHit=$oHit missed=$missed pTotal=$hudPlayerTotal oTotal=$hudOpponentTotal processed=${pHit + oHit + missed}');
+    }
     if (!noteHudWarned
       && (!(pHit >= 0) || !(oHit >= 0) || !(missed >= 0)
         || !(hudPlayerTotal >= 0) || !(hudOpponentTotal >= 0)))
@@ -3127,6 +3138,12 @@ class PlayState extends MusicBeatSubState
     noteHudTexts[0].text = formatNoteCount(oHit) + ' / ' + formatNoteCount(hudOpponentTotal);
     noteHudTexts[1].text = formatNoteCount(processed) + ' / ' + formatNoteCount(chartTotal) + ' / ' + formatNoteCount(remaining);
     noteHudTexts[2].text = formatNoteCount(pHit) + ' / ' + formatNoteCount(hudPlayerTotal);
+
+    if (!noteHudStringsDumped && (hudPlayerTotal > 0 || hudOpponentTotal > 0))
+    {
+      noteHudStringsDumped = true;
+      trace('NOTE-HUD strings: [0]="${noteHudTexts[0].text}" [1]="${noteHudTexts[1].text}" [2]="${noteHudTexts[2].text}"');
+    }
 
     layoutNoteHud();
   }
@@ -3796,6 +3813,8 @@ class PlayState extends MusicBeatSubState
    * frame (both strumlines share the budget). Reset in processNotes.
    */
   var raidEventBudget:Int = 0;
+  /** Cached per-direction probe sprites for aggregated judge script events. */
+  var raidProbes:Map<Strumline, Array<Null<NoteSprite>>> = new Map();
   /** Max representative script events per frame across both judges. */
   public static var JUDGE_EVENTS_PER_TICK:Int =
     Std.parseInt(Sys.getEnv("RAID_JUDGE_EVENTS") ?? "256") ?? 256;
@@ -3828,14 +3847,31 @@ class PlayState extends MusicBeatSubState
   {
     if (stackSum <= 0) return;
     var isPlayerSide:Bool = playerStrumline == strumline;
-    var probe:Null<NoteSprite> = null;
     var healthChange:Float = Constants.HEALTH_MISS_PENALTY;
     var playSound:Bool = true;
 
     if (raidEventBudget > 0)
     {
       raidEventBudget--;
-      probe = strumline.buildDirProbeSprite(dir);
+      // Probe sprites are cached per strumline+direction: constructing a
+      // NoteSprite costs ~0.3ms (graphics/animation setup), which at run
+      // rates of thousands/sec dominated the entire judge budget. The
+      // sprite is only an event data carrier — noteData is swapped per
+      // dispatch, so reuse is safe.
+      var cache = raidProbes.get(strumline);
+      if (cache == null)
+      {
+        cache = [for (i in 0...Strumline.KEY_COUNT) null];
+        raidProbes.set(strumline, cache);
+      }
+      var d:Int = dir % Strumline.KEY_COUNT;
+      if (d < 0) d += Strumline.KEY_COUNT;
+      var probe:Null<NoteSprite> = cache[d];
+      if (probe == null)
+      {
+        probe = strumline.buildDirProbeSprite(dir);
+        cache[d] = probe;
+      }
       var snd:SongNoteData = new SongNoteData(time, data, 0, "");
       snd.stack = Std.int(Math.min(stackSum, 2000000000));
       snd.raidUid = uid;

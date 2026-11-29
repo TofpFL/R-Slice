@@ -15,7 +15,7 @@ class ResultScore extends FlxTypedSpriteGroup<ScoreNum>
   {
     if (group == null || group.members == null) return val;
     var loopNum:Int = group.members.length - 1;
-    var dumbNumb:Float = Math.floor(val);
+    var dumbNumb:Float = Math.ffloor(val);
     // var prevNum:ScoreNum;
 
     dumbNumb = Math.min(dumbNumb, Math.pow(10, group.members.length) - 1);
@@ -36,7 +36,7 @@ class ResultScore extends FlxTypedSpriteGroup<ScoreNum>
       // funnyNum.y = (funnyNum.baseY - (funnyNum.height / 2)) + 73;
       // funnyNum.x = (funnyNum.baseX - (funnyNum.width / 2)) + 450; // this plus value is hand picked lol!
 
-      dumbNumb = Math.floor(dumbNumb / 10);
+      dumbNumb = Math.ffloor(dumbNumb / 10);
       loopNum--;
     }
 

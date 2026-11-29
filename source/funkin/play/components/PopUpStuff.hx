@@ -72,12 +72,12 @@ class PopUpStuff extends FlxTypedGroup<FunkinSprite>
   public function displayCombo(combo:Float = 0):Void
   {
     var seperatedScore:Array<Int> = [];
-    var tempCombo:Float = Math.floor(combo);
+    var tempCombo:Float = Math.ffloor(combo);
 
     while (tempCombo != 0)
     {
       seperatedScore.push(Std.int(tempCombo % 10));
-      tempCombo = Math.floor(tempCombo / 10);
+      tempCombo = Math.ffloor(tempCombo / 10);
     }
     while (seperatedScore.length < 3)
       seperatedScore.push(0);
