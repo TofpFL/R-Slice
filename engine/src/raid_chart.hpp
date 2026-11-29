@@ -70,6 +70,8 @@ public:
     // later pump() hits the LRU cache. Futures are reaped incrementally on
     // the next pump()/close(); decoded events live only in the cache.
     void prefetch(int64_t startUs, int64_t endUs);
+    // Outstanding prefetch decode batches (telemetry).
+    size_t prefetchDepth() const { return prefetchFuts_.size(); }
     void harvestPrefetch();
     // Song restart / seek-back: forget coverage so already-passed chunks
     // get re-warmed (the LRU may have evicted them since).
@@ -163,6 +165,10 @@ private:
     ChartStream* stream_ = nullptr;
     int64_t fedUs_ = 0, prefetchUs_ = 0;
     uint64_t fedEvents_ = 0, appendedEvents_ = 0, fedStack_ = 0;
+    // Instantaneous-rate trackers for the prefetch lead bound — see
+    // engine_abi.cpp's AbiEngine::lastPrefFed*.
+    uint64_t lastPrefFedEvents_ = 0;
+    int64_t lastPrefFedUs_ = 0;
     double lastPumpMs_ = 0, lastConvertMs_ = 0, lastGcMs_ = 0;
     // Reused pump scratch: avoids a fresh Event/index allocation every
     // frame; capacity persists across advance() calls. bufPos_ is the

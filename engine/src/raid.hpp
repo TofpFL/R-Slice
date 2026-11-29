@@ -330,6 +330,9 @@ public:
     // Phase D compiled op-cache footprint in bytes (ops + literal events +
     // group entries across all compiled patterns). 0 when disabled.
     uint64_t compiledCacheBytes() const;
+    // Decode semaphore slots currently held (worker + synchronous decodes).
+    // For worker-utilization telemetry.
+    int decodeSlotsInUse() const;
 
     // Unique notes stored in the pattern table: events physically present in
     // pattern defs (each stored once, never expanded), stack-weighted for

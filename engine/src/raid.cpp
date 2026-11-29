@@ -3024,6 +3024,10 @@ struct Semaphore {
         }
         cv.notify_one();
     }
+    int inUseCount() {
+        std::lock_guard<std::mutex> lk(m);
+        return inUse;
+    }
 };
 
 struct DecodeGuard {
@@ -3843,6 +3847,10 @@ void Reader::decodePhaseStats(uint64_t& readNs, uint64_t& emitNs,
 
 uint64_t Reader::compiledCacheBytes() const {
     return impl_ ? impl_->cpatBytes_.load(std::memory_order_relaxed) : 0;
+}
+
+int Reader::decodeSlotsInUse() const {
+    return impl_ ? impl_->decSem_.inUseCount() : 0;
 }
 
 EvalStats Reader::evalStats() const {

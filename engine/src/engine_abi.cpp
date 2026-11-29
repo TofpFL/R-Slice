@@ -82,6 +82,13 @@ struct AbiEngine {
     int64_t fedUs = std::numeric_limits<int64_t>::min() / 4;
     int64_t prefetchUs = 0;
     uint64_t fedEvents = 0;
+    // Instantaneous-rate trackers for the prefetch lead computation:
+    // fedEvents/fedUs averaged over the whole song underestimates dense-
+    // section rates (sparse intro drags the mean down ~2.5x), which used
+    // to leave the prefetch horizon beyond what the LRU can hold.
+    uint64_t lastPrefFedEvents = 0;
+    int64_t lastPrefFedUs = 0;
+    bool prefetchEnabled = true;
     // Stack-weighted counterpart of fedEvents: each Event carries `stack`
     // merged notes, so the logical note count is sum(stack), not the
     // physical event count (e.g. 173M events -> 11T notes on e404c).
@@ -287,22 +294,32 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
         compactPair(eng.evsBuf, eng.idxBuf, eng.evsScratch, eng.idxScratch,
                     eng.bufPos, kCompactThreshold);
     }
-    // Prefetch — same adaptive window as PlaybackFeed::advance.
-    if (endUs >= eng.prefetchUs) {
-        double pm = kPrefetchMs;
-        const double fedSec = eng.fedUs > 0 ? double(eng.fedUs) / 1e6 : 0.0;
+    // Prefetch — anchored at fedUs_ (the real consumption frontier) and
+    // bounded by what the chunk LRU can retain. Workers may decode ahead,
+    // but the LRU evicts by event count: requesting more than ~half the
+    // event budget ahead means tail chunks are evicted before the pump
+    // reaches them — the decode is wasted AND the pump still pays a
+    // synchronous miss (the E404C thrash: em≈stream, ~every chunk decoded
+    // ~twice). Lead = capacity / instantaneous feed rate.
+    if (eng.prefetchEnabled && endUs >= eng.prefetchUs) {
+        double leadMs = kPrefetchMs;
         const uint64_t cap = eng.stream->cachedEventCapacity();
-        if (fedSec > 1.0 && eng.fedEvents > 0 && cap > 0) {
-            const double evPerSec = double(eng.fedEvents) / fedSec;
+        if (eng.fedUs > 0 && eng.fedEvents > eng.lastPrefFedEvents &&
+            eng.fedUs > eng.lastPrefFedUs && cap > 0) {
+            const double evPerSec =
+                double(eng.fedEvents - eng.lastPrefFedEvents) * 1e6 /
+                double(eng.fedUs - eng.lastPrefFedUs);
             const double fitSec = double(cap / 2) / std::max(1.0, evPerSec);
-            // Floor lowered from 2000ms: at multi-M events/sec the old floor
-            // asked the LRU to hold ~3x its capacity, guaranteeing thrash.
-            // 500ms still keeps workers fed at ordinary densities.
-            pm = std::min(kPrefetchMs, std::max(500.0, fitSec * 1000.0));
+            // Floor 250ms: below that workers cannot stay ahead of even a
+            // modest decode burst; the LRU still bounds the real window.
+            leadMs = std::min(kPrefetchMs, std::max(250.0, fitSec * 1000.0));
         }
-        eng.stream->prefetch(int64_t(0),
-                             endUs + int64_t(pm * 1000.0));
-        eng.prefetchUs = endUs + int64_t(pm * 500.0);
+        const int64_t targetUs = std::max<int64_t>(eng.fedUs, 0) +
+                                 int64_t(leadMs * 1000.0);
+        eng.stream->prefetch(int64_t(0), targetUs);
+        eng.lastPrefFedEvents = eng.fedEvents;
+        eng.lastPrefFedUs = eng.fedUs;
+        eng.prefetchUs = endUs + int64_t(leadMs * 500.0);
     }
     return true;
 }
@@ -375,6 +392,10 @@ void* gh_engine_open(const char* path, char* err, size_t errLen) {
         if (const char* s = std::getenv("RAID_DECODES")) {
             const int v = std::atoi(s);
             if (v > 0) eng->stream->reader().setMaxConcurrentDecodes(v);
+        }
+        //   RAID_PREFETCH=0        disable async chunk prefetch (A/B)
+        if (const char* s = std::getenv("RAID_PREFETCH")) {
+            eng->prefetchEnabled = std::atoi(s) != 0;
         }
     }
     return eng.release();
@@ -564,7 +585,7 @@ int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
         " fed=%lld pend=%zu buf=%zu pos=%zu pump=%.2fms conv=%.2fms"
         " rd=%.1fms em=%.1fms st=%.1fms"
         " leaf=%llu fbA=%llu fbU=%llu fbD=%llu lskip=%llu"
-        " fedstk=%llu bufcap=%zu pcap=%zu cpat=%llu",
+        " fedstk=%llu bufcap=%zu pcap=%zu cpat=%llu dec=%d pf=%zu",
         (unsigned long long)hits, (unsigned long long)misses,
         (unsigned long long)decodes, (unsigned long long)bytes,
         (unsigned long long)rd.cachedEvents(),
@@ -579,7 +600,8 @@ int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
         (unsigned long long)es.uniformSkip.load(),
         (unsigned long long)eng.fedStack,
         eng.evsBuf.capacity(), eng.pending.capacity(),
-        (unsigned long long)rd.compiledCacheBytes());
+        (unsigned long long)rd.compiledCacheBytes(),
+        rd.decodeSlotsInUse(), eng.stream->prefetchDepth());
     return n < 0 || size_t(n) >= len ? -1 : 0;
 }
 

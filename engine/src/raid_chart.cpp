@@ -338,6 +338,12 @@ void ChartStream::prefetch(int64_t startUs, int64_t endUs) {
     // frame spike at high density. ~16 chunks/task keeps all workers
     // busy while cutting thread creation by an order of magnitude.
     constexpr size_t kPrefetchBatch = 16;
+    // Backpressure: if workers are already this far behind, stop queueing —
+    // the bounded lead keeps the steady-state outstanding set far smaller;
+    // this only trips during decode stalls (e.g. contended cores), where
+    // queueing more would just waste memory and decode work that the LRU
+    // would evict anyway.
+    if (prefetchFuts_.size() >= 256) return;
     for (size_t b = first; b < last; b += kPrefetchBatch)
         prefetchFuts_.push_back(
             reader_.warmChunksAsync(b, std::min(last, b + kPrefetchBatch)));
@@ -442,21 +448,30 @@ bool PlaybackFeed::advance(double songMs, Session& session, int keys,
         // far that the request window exceeds what the LRU can hold —
         // beyond that, tail chunks are evicted before use and the decode
         // work is wasted (and near chunks get evicted by far ones).
-        // Half the event budget is reserved for the window itself.
+        // Anchored at fedUs_ (the consumption frontier) and sized by the
+        // INSTANTANIAL feed rate: the song-average rate underestimates
+        // dense sections ~2.5x, which is what let the horizon outrun the
+        // cache on E404C. Same bound as AbiEngine's pump.
         double prefetchMs = kPrefetchMs;
-        const double fedSec = fedUs_ > 0 ? double(fedUs_) / 1e6 : 0.0;
         const uint64_t cap = stream_->cachedEventCapacity();
-        if (fedSec > 1.0 && fedEvents_ > 0 && cap > 0) {
-            const double evPerSec = double(fedEvents_) / fedSec;
+        if (fedUs_ > 0 && fedEvents_ > lastPrefFedEvents_ &&
+            fedUs_ > lastPrefFedUs_ && cap > 0) {
+            const double evPerSec =
+                double(fedEvents_ - lastPrefFedEvents_) * 1e6 /
+                double(fedUs_ - lastPrefFedUs_);
             const double fitSec = double(cap / 2) / std::max(1.0, evPerSec);
-            prefetchMs = std::min(kPrefetchMs, std::max(2000.0, fitSec * 1000.0));
+            prefetchMs = std::min(kPrefetchMs, std::max(250.0, fitSec * 1000.0));
         }
         // Anchor at 0: on the first call (and after resetPrefetch) this
         // warms the whole startup window on workers instead of leaving
         // the first ~4 s of chart for the pump to decode synchronously.
         // Later calls are unaffected — prefetchCoveredUs_ collapses the
         // request range to only the new tail.
-        stream_->prefetch(int64_t(0), endUs + int64_t(prefetchMs * 1000.0));
+        const int64_t targetUs = std::max<int64_t>(fedUs_, 0) +
+                                 int64_t(prefetchMs * 1000.0);
+        stream_->prefetch(int64_t(0), targetUs);
+        lastPrefFedEvents_ = fedEvents_;
+        lastPrefFedUs_ = fedUs_;
         prefetchUs_ = endUs + int64_t(prefetchMs * 500.0);
     }
     return true;
