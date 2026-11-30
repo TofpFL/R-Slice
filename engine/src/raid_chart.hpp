@@ -66,6 +66,23 @@ public:
     bool pump(int64_t startUs, int64_t endUs, std::vector<Event>& out,
               std::vector<uint64_t>& indices, std::string& err);
 
+    // pump() variant appending packed 7-double records directly —
+    // [timeMs, lane, side, lengthMs, kind|flags<<8|type<<16, stack, index].
+    // maxRecs bounds records this call; completed=false means the limit
+    // stopped the walk — resume at (last emitted event time, lastIndex+1).
+    bool pumpPacked(int64_t startUs, int64_t endUs, std::vector<double>& out,
+                    size_t maxRecs, uint64_t minIndex, uint64_t& lastIndex,
+                    bool& completed, uint64_t& stackSum, std::string& err);
+
+    // pumpPacked() variant emitting final per-side 5-double pend records
+    // straight into the caller's note queues (see Reader::rangeWindowPackedNotes).
+    bool pumpPackedNotes(int64_t startUs, int64_t endUs,
+                         std::vector<double>& out0, std::vector<double>& out1,
+                         size_t room0, size_t room1, uint64_t minIndex,
+                         uint64_t& lastIndex, int64_t& lastTimeUs,
+                         bool& completed, uint64_t& stackSum,
+                         std::string& err);
+
     // Warms the chunks overlapping [startUs, endUs) on worker threads so a
     // later pump() hits the LRU cache. Futures are reaped incrementally on
     // the next pump()/close(); decoded events live only in the cache.

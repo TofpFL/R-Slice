@@ -3082,6 +3082,9 @@ struct Reader::Impl {
     // missed the LRU, actual chunk decodes, and raw payload bytes decoded.
     std::atomic<uint64_t> cacheHits_{0}, cacheMisses_{0};
     std::atomic<uint64_t> chunkDecodes_{0}, bytesDecoded_{0};
+    // Miss-path attribution: which caller paid for the decode.
+    std::atomic<uint64_t> missWarm_{0}, missRange_{0}, missSlice_{0};
+    std::atomic<uint64_t> missChunk_{0};
     EvalStats evalStats_;   // lazy-decode work counters (see raid.hpp)
     // Decode-phase timers (ns, cumulative): payload read/inflate/crc,
     // op-stream expansion, and LRU eviction scans — separates I/O+decompress
@@ -3625,6 +3628,7 @@ struct Reader::Impl {
         c.index = i;
         c.stamp = ++cacheStamp_;
         cacheMisses_.fetch_add(1, std::memory_order_relaxed);
+        missChunk_.fetch_add(1, std::memory_order_relaxed);
         chunkDecodes_.fetch_add(1, std::memory_order_relaxed);
         bytesDecoded_.fetch_add(chunks_[i].rawSize, std::memory_order_relaxed);
         if (!decodeChunk(chunks_[i], c.events, err)) return false;
@@ -3669,6 +3673,7 @@ struct Reader::Impl {
         c.index = i;
         c.stamp = ++cacheStamp_;
         cacheMisses_.fetch_add(1, std::memory_order_relaxed);
+        missWarm_.fetch_add(1, std::memory_order_relaxed);
         chunkDecodes_.fetch_add(1, std::memory_order_relaxed);
         bytesDecoded_.fetch_add(chunks_[i].rawSize, std::memory_order_relaxed);
         const bool ok = decodeChunk(chunks_[i], c.events, err);
@@ -3727,6 +3732,7 @@ struct Reader::Impl {
         c.index = i;
         c.stamp = ++cacheStamp_;
         cacheMisses_.fetch_add(1, std::memory_order_relaxed);
+        missRange_.fetch_add(1, std::memory_order_relaxed);
         chunkDecodes_.fetch_add(1, std::memory_order_relaxed);
         bytesDecoded_.fetch_add(chunks_[i].rawSize, std::memory_order_relaxed);
         const bool ok = decodeChunk(chunks_[i], c.events, err);
@@ -3852,9 +3858,155 @@ struct Reader::Impl {
                 return rangeChunk(i, startUs, endUs, out, &indices, err);
         }
         cacheMisses_.fetch_add(1, std::memory_order_relaxed);
+        missSlice_.fetch_add(1, std::memory_order_relaxed);
         chunkDecodes_.fetch_add(1, std::memory_order_relaxed);
         bytesDecoded_.fetch_add(chunks_[i].rawSize, std::memory_order_relaxed);
         return decodeChunkSliced(chunks_[i], startUs, endUs, out, indices, err);
+    }
+
+    // rangeWindowPackedChunk: cache hits pack straight out of the resident
+    // event vector; misses decode via rangeWindowChunk into scratch
+    // vectors (rare — prefetch keeps the frontier resident) and pack from
+    // there. Returns 0 = chunk done, 1 = record limit hit, -1 = error.
+    int rangeWindowPackedChunk(size_t i, int64_t startUs, int64_t endUs,
+                               std::vector<double>& out, size_t maxRecs,
+                               uint64_t minIndex, uint64_t& lastIndex,
+                               uint64_t& stackSum, std::string& err) {
+        if (i >= chunks_.size()) { err = "chunk index out of range"; return -1; }
+        const uint64_t base = chunks_[i].firstEvent;
+        size_t emitted = 0;
+        auto emitOne = [&](const Event& e, uint64_t idx) {
+            const size_t old = out.size();
+            out.resize(old + 7);
+            double* r = out.data() + old;
+            r[0] = double(e.timeUs) * 0.001;
+            r[1] = double(e.lane);
+            r[2] = double(e.side);
+            r[3] = double(e.lengthUs) * 0.001;
+            r[4] = double(uint32_t(e.kind) | (uint32_t(e.flags) << 8) |
+                          (uint32_t(e.type) << 16));
+            r[5] = double(e.stack);
+            r[6] = double(idx);
+            stackSum += e.stack ? e.stack : 1;
+            lastIndex = idx;
+            ++emitted;
+        };
+        const auto over = [&] { return maxRecs != 0 && emitted >= maxRecs; };
+        {
+            std::lock_guard<std::mutex> lk(cacheMutex_);
+            if (Cached* hit = cacheFind(i)) {
+                // Events with global index < minIndex form a prefix (index
+                // order == time order) — skip straight to it.
+                if (hit->events.empty() ||
+                    minIndex > base + hit->events.size() - 1) {
+                    hit->stamp = ++cacheStamp_;
+                    cacheHits_.fetch_add(1, std::memory_order_relaxed);
+                    return 0;
+                }
+                const size_t k =
+                    minIndex > base ? size_t(minIndex - base) : 0;
+                for (size_t j = k; j < hit->events.size(); ++j) {
+                    const Event& e = hit->events[j];
+                    if (e.timeUs >= endUs) break;
+                    if (e.timeUs < startUs) continue;
+                    emitOne(e, base + j);
+                    if (over()) {
+                        hit->stamp = ++cacheStamp_;
+                        cacheHits_.fetch_add(1, std::memory_order_relaxed);
+                        return 1;
+                    }
+                }
+                hit->stamp = ++cacheStamp_;
+                cacheHits_.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+        }
+        // Miss: reuse the windowed decode path (inflight wait, whole-chunk
+        // decode+cache when mostly covered, sliced decode otherwise).
+        std::vector<Event> tmpEv;
+        std::vector<uint64_t> tmpIdx;
+        if (!rangeWindowChunk(i, startUs, endUs, tmpEv, tmpIdx, err))
+            return -1;
+        for (size_t k = 0; k < tmpEv.size(); ++k) {
+            if (tmpIdx[k] < minIndex) continue;
+            emitOne(tmpEv[k], tmpIdx[k]);
+            if (over()) return 1;
+        }
+        return 0;
+    }
+
+    // rangeWindowPackedNotesChunk: same walk as rangeWindowPackedChunk but
+    // emits final 5-double per-side pend records, skipping non-playable
+    // events and stopping when either side's room is exhausted.
+    // Returns 0 = chunk done, 1 = side room exhausted, -1 = error.
+    int rangeWindowPackedNotesChunk(
+            size_t i, int64_t startUs, int64_t endUs,
+            std::vector<double>& out0, std::vector<double>& out1,
+            size_t room0, size_t room1, uint64_t minIndex,
+            uint64_t& lastIndex, int64_t& lastTimeUs, uint64_t& stackSum,
+            std::string& err) {
+        if (i >= chunks_.size()) { err = "chunk index out of range"; return -1; }
+        const uint64_t base = chunks_[i].firstEvent;
+        size_t emitted0 = 0, emitted1 = 0;
+        auto emitOne = [&](const Event& e, uint64_t idx) -> int {
+            // 0 = emitted, 1 = side full (stop), 2 = not playable (skip)
+            const int lane = e.lane;
+            const int side = e.side;
+            if (lane > 3 || (side != 0 && side != 1)) return 2;
+            std::vector<double>& out = side == 1 ? out1 : out0;
+            size_t& emitted = side == 1 ? emitted1 : emitted0;
+            const size_t room = side == 1 ? room1 : room0;
+            if (emitted >= room) return 1;
+            const size_t old = out.size();
+            out.resize(old + 5);
+            double* r = out.data() + old;
+            r[0] = double(e.timeUs) * 0.001;
+            r[1] = double((side == 1 ? 0 : 4) + lane);
+            r[2] = double(e.lengthUs) * 0.001;
+            r[3] = double(e.stack > 1 ? e.stack : 1);
+            r[4] = double(idx);
+            stackSum += e.stack ? e.stack : 1;
+            lastIndex = idx;
+            lastTimeUs = e.timeUs;
+            ++emitted;
+            return 0;
+        };
+        {
+            std::lock_guard<std::mutex> lk(cacheMutex_);
+            if (Cached* hit = cacheFind(i)) {
+                if (hit->events.empty() ||
+                    minIndex > base + hit->events.size() - 1) {
+                    hit->stamp = ++cacheStamp_;
+                    cacheHits_.fetch_add(1, std::memory_order_relaxed);
+                    return 0;
+                }
+                const size_t k =
+                    minIndex > base ? size_t(minIndex - base) : 0;
+                for (size_t j = k; j < hit->events.size(); ++j) {
+                    const Event& e = hit->events[j];
+                    if (e.timeUs >= endUs) break;
+                    if (e.timeUs < startUs) continue;
+                    const int rc = emitOne(e, base + j);
+                    if (rc == 1) {
+                        hit->stamp = ++cacheStamp_;
+                        cacheHits_.fetch_add(1, std::memory_order_relaxed);
+                        return 1;
+                    }
+                }
+                hit->stamp = ++cacheStamp_;
+                cacheHits_.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+        }
+        std::vector<Event> tmpEv;
+        std::vector<uint64_t> tmpIdx;
+        if (!rangeWindowChunk(i, startUs, endUs, tmpEv, tmpIdx, err))
+            return -1;
+        for (size_t k = 0; k < tmpEv.size(); ++k) {
+            if (tmpIdx[k] < minIndex) continue;
+            if (emitOne(tmpEv[k], tmpIdx[k]) == 1) return 1;
+        }
+        return 0;
     }
 };
 
@@ -3923,6 +4075,16 @@ void Reader::cacheStats(uint64_t& hits, uint64_t& misses,
     misses = impl_->cacheMisses_.load(std::memory_order_relaxed);
     decodes = impl_->chunkDecodes_.load(std::memory_order_relaxed);
     bytesDecoded = impl_->bytesDecoded_.load(std::memory_order_relaxed);
+}
+
+void Reader::missPathStats(uint64_t& warm, uint64_t& range,
+                           uint64_t& slice, uint64_t& chunk) const {
+    warm = range = slice = chunk = 0;
+    if (!impl_) return;
+    warm = impl_->missWarm_.load(std::memory_order_relaxed);
+    range = impl_->missRange_.load(std::memory_order_relaxed);
+    slice = impl_->missSlice_.load(std::memory_order_relaxed);
+    chunk = impl_->missChunk_.load(std::memory_order_relaxed);
 }
 
 void Reader::decodePhaseStats(uint64_t& readNs, uint64_t& emitNs,
@@ -4109,6 +4271,72 @@ bool Reader::rangeWindow(int64_t startUs, int64_t endUs, std::vector<Event>& out
     }
     for (size_t i = lo; i < chunks.size() && chunks[i].firstTimeUs < endUs; ++i)
         if (!im.rangeWindowChunk(i, startUs, endUs, out, indices, err)) return false;
+    return true;
+}
+
+bool Reader::rangeWindowPacked(int64_t startUs, int64_t endUs,
+                               std::vector<double>& out, size_t maxRecs,
+                               uint64_t minIndex, uint64_t& lastIndex,
+                               bool& completed, uint64_t& stackSum,
+                               std::string& err) {
+    if (!impl_) { err = "not open"; return false; }
+    Impl& im = *impl_;
+    completed = true;
+    if (endUs <= startUs || im.chunks_.empty()) return true;
+    const auto& chunks = im.chunks_;
+    size_t lo = 0, hi = chunks.size();
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (chunks[mid].lastTimeUs >= startUs) hi = mid; else lo = mid + 1;
+    }
+    size_t emitted = 0;
+    for (size_t i = lo; i < chunks.size() && chunks[i].firstTimeUs < endUs; ++i) {
+        if (maxRecs != 0 && emitted >= maxRecs) {
+            completed = false;
+            break;
+        }
+        const size_t outBefore = out.size();
+        const size_t rem = maxRecs == 0 ? 0 : maxRecs - emitted;
+        const int rc = im.rangeWindowPackedChunk(
+            i, startUs, endUs, out, rem, minIndex, lastIndex, stackSum, err);
+        emitted += (out.size() - outBefore) / 7;
+        if (rc < 0) return false;
+        if (rc == 1) { completed = false; break; }
+    }
+    return true;
+}
+
+bool Reader::rangeWindowPackedNotes(int64_t startUs, int64_t endUs,
+                                    std::vector<double>& out0,
+                                    std::vector<double>& out1,
+                                    size_t room0, size_t room1,
+                                    uint64_t minIndex, uint64_t& lastIndex,
+                                    int64_t& lastTimeUs, bool& completed,
+                                    uint64_t& stackSum, std::string& err) {
+    if (!impl_) { err = "not open"; return false; }
+    Impl& im = *impl_;
+    completed = true;
+    if (endUs <= startUs || im.chunks_.empty()) return true;
+    const auto& chunks = im.chunks_;
+    size_t lo = 0, hi = chunks.size();
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (chunks[mid].lastTimeUs >= startUs) hi = mid; else lo = mid + 1;
+    }
+    size_t e0 = 0, e1 = 0;
+    for (size_t i = lo; i < chunks.size() && chunks[i].firstTimeUs < endUs; ++i) {
+        const size_t o0 = out0.size(), o1 = out1.size();
+        const int rc = im.rangeWindowPackedNotesChunk(
+            i, startUs, endUs, out0, out1,
+            e0 < room0 ? room0 - e0 : 0, e1 < room1 ? room1 - e1 : 0,
+            minIndex, lastIndex, lastTimeUs, stackSum, err);
+        e0 += (out0.size() - o0) / 5;
+        e1 += (out1.size() - o1) / 5;
+        if (rc < 0) return false;
+        if (rc == 1) { completed = false; break; }
+        if ((e0 >= room0 && room0 != SIZE_MAX) ||
+            (e1 >= room1 && room1 != SIZE_MAX)) { completed = false; break; }
+    }
     return true;
 }
 

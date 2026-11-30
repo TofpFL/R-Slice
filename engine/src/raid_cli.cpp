@@ -1211,6 +1211,9 @@ static int densbench(const std::string& path, bool realtime, uint64_t memBudgetM
     uint64_t ch = 0, cm = 0, cd = 0, cbd = 0;
     cs.reader().cacheStats(ch, cm, cd, cbd);
     const uint64_t cachedEv = cs.cachedEvents(), cachedCap = cs.cachedEventCapacity();
+    uint64_t mw = 0, mr = 0, ms = 0, mc = 0, mtot = 0;
+    cs.reader().missPathStats(mw, mr, ms, mc);
+    { uint64_t h2, m2, d2, b2; cs.reader().cacheStats(h2, m2, d2, b2); mtot = m2; }
     cs.close();
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     auto pct = [](std::vector<double> v, double q) {
@@ -1254,6 +1257,10 @@ static int densbench(const std::string& path, bool realtime, uint64_t memBudgetM
                 (unsigned long long)ch, (unsigned long long)cm,
                 queries ? 100.0 * double(ch) / double(queries) : 0.0,
                 (unsigned long long)cd, double(cbd) / 1048576.0, cbd / secs / 1048576.0);
+    std::printf("  miss paths: warm=%llu range=%llu slice=%llu chunk=%llu total=%llu\n",
+                (unsigned long long)mw, (unsigned long long)mr,
+                (unsigned long long)ms, (unsigned long long)mc,
+                (unsigned long long)mtot);
     std::printf("  cache resident %llu/%llu events (%.1f MB / %.1f MB budget)\n",
                 (unsigned long long)cachedEv, (unsigned long long)cachedCap,
                 double(cachedEv) * 32.0 / 1048576.0,

@@ -256,6 +256,45 @@ public:
     bool rangeWindow(int64_t startUs, int64_t endUs, std::vector<Event>& out,
                      std::vector<uint64_t>& indices, std::string& err);
 
+    // rangeWindow() variant that appends packed 7-double records directly,
+    // skipping the Event + index vectors entirely (the hot streaming path):
+    //   [timeMs, lane, side, lengthMs, kind|flags<<8|type<<16, stack, index]
+    // `minIndex` is a resume cursor — events with global index < minIndex
+    // are skipped (already emitted before a record-limit stop). Global
+    // indices are strictly monotonic with event time, so resuming at
+    // startUs = last emitted event's time with minIndex = lastIndex + 1
+    // neither duplicates nor drops events, including same-timestamp runs.
+    // `maxRecs` bounds records appended this call (0 = unlimited);
+    // `completed` returns false when the limit stopped the walk mid-window.
+    // `lastIndex` receives the global index of the last emitted record
+    // (unchanged when none were emitted); `stackSum` accumulates
+    // sum(stack>0?stack:1) for feed-rate telemetry.
+    bool rangeWindowPacked(int64_t startUs, int64_t endUs,
+                           std::vector<double>& out, size_t maxRecs,
+                           uint64_t minIndex, uint64_t& lastIndex,
+                           bool& completed, uint64_t& stackSum,
+                           std::string& err);
+
+    // rangeWindowPacked() variant emitting the final per-side pend
+    // records directly — 5 doubles each:
+    //   [timeMs, data, lengthMs, stack, index]
+    //   data = (side==1 ? 0 : 4) + lane   (0 opponent -> 4+lane,
+    //                                     1 player  -> lane)
+    // Events that are not playable notes (lane > 3 or side not in
+    // {0,1}) are skipped, matching the engine's pending->pend filter.
+    // `room0`/`room1` bound how many records each side queue may still
+    // accept; emission stops at the first playable event whose side is
+    // full — `completed` returns false and callers resume at
+    // (lastTimeUs, lastIndex + 1) exactly like rangeWindowPacked().
+    // `lastTimeUs` receives the last emitted event's timeUs.
+    bool rangeWindowPackedNotes(int64_t startUs, int64_t endUs,
+                                std::vector<double>& out0,
+                                std::vector<double>& out1,
+                                size_t room0, size_t room1,
+                                uint64_t minIndex, uint64_t& lastIndex,
+                                int64_t& lastTimeUs, bool& completed,
+                                uint64_t& stackSum, std::string& err);
+
     // Cumulative decode-work counters (leaf instances, repeats iterated vs
     // arithmetically skipped, ops walked). Snapshot for benchmarking.
     EvalStats evalStats() const;
@@ -323,6 +362,10 @@ public:
     // or access pattern works against the cache.
     void cacheStats(uint64_t& hits, uint64_t& misses,
                     uint64_t& decodes, uint64_t& bytesDecoded) const;
+    // Miss-path attribution: decodes paid by the prefetch warmer, the
+    // whole-chunk range path, and the sliced (uncached) window path.
+    void missPathStats(uint64_t& warm, uint64_t& range,
+                       uint64_t& slice, uint64_t& chunk) const;
     // Decode-phase timers (nanoseconds, cumulative): payload read+inflate+crc,
     // op-stream expansion (emitOps), and LRU eviction scans inside cacheStore.
     void decodePhaseStats(uint64_t& readNs, uint64_t& emitNs,

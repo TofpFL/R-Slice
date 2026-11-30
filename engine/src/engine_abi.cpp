@@ -36,19 +36,17 @@ constexpr int64_t kEmergencyAheadUs = 500000;
 constexpr int kMaxEmergencySlices = 16;
 constexpr double kLookaheadMs = 4000.0;
 constexpr double kPrefetchMs = 16000.0;
-constexpr size_t kMaxConvert = 32768;
-// Pumped-but-unconverted + converted-but-undrained event backlog cap,
-// counted TOGETHER so total buffered events stay bounded regardless of
-// where they sit in the pipeline. evsBuf+idxBuf cost ~32 B/event,
-// pendingNotes ~56 B/event; 2M mixed ≈ 100-130 MiB worst case. Past this the
-// pump stalls (fedUs preserved) instead of growing without bound — a
-// lagging song beats an OOM freeze. (Previously only the unconverted
-// half was counted, so `pending` could grow without limit while the
-// consumer fell behind — the E404C memory-exhaustion path.)
+// Undrained pending-record backlog cap, counted against the total
+// in-flight budget below. pendingNotes costs ~56 B/record; 2M records
+// ≈ 112 MiB worst case. Past this the pump stalls (fedUs/fedIndex
+// preserved) instead of growing without bound — a lagging song beats
+// an OOM freeze. (Previously only part of the pipeline was counted, so
+// `pending` could grow without limit while the consumer fell behind —
+// the E404C memory-exhaustion path.)
 constexpr size_t kMaxBufferedEvents = size_t(2) << 20;
-// Converted events awaiting the caller's drain are capped at half the
+// Pending records awaiting the caller's drain are capped at half the
 // total budget so a stalled consumer cannot starve the fetch side
-// entirely; conversion simply pauses until drainPending catches up.
+// entirely; the pump simply pauses until drainPending catches up.
 constexpr size_t kMaxPendingEvents = size_t(1) << 20;
 // Reclaim a consumed vector prefix once this many entries sit before the
 // cursor. Each compaction copies only the live tail, so the amortized
@@ -67,18 +65,17 @@ struct AbiEngine {
     Chart jsonChart;
     size_t jsonCursor = 0;
 
-    // Pump scratch — same role as PlaybackFeed::evsBuf_/idxBuf_/bufPos_.
-    std::vector<Event> evsBuf;
-    std::vector<uint64_t> idxBuf;
-    size_t bufPos = 0;
     // Scratch targets for prefix compaction: vectors can only release
     // memory from the back, so a consumed prefix would otherwise stay
     // resident until the buffer fully drains — during a sustained
-    // dense-chart burst that grew evsBuf past 170M events (~5 GiB) even
+    // dense-chart burst the backlog grew past 170M events (~5 GiB) even
     // though the unconsumed backlog was capped. compactPrefix() moves
     // the live tail into scratch and swaps, bounding total size.
-    std::vector<Event> evsScratch;
-    std::vector<uint64_t> idxScratch;
+    // Resume cursor for the packed pump: global expanded-event index of
+    // the last record appended to pendingNotes (+1). Global indices are
+    // monotonic with event time, so (fedUs, fedIndex) resumes a
+    // record-limit stop without duplicating or dropping events.
+    uint64_t fedIndex = 0;
     int64_t fedUs = std::numeric_limits<int64_t>::min() / 4;
     int64_t prefetchUs = 0;
     uint64_t fedEvents = 0;
@@ -156,30 +153,10 @@ void compactPrefix(std::vector<T>& buf, std::vector<U>& scratch, size_t& pos,
     pos = 0;
 }
 
-// evsBuf/idxBuf are parallel vectors sharing one cursor — compact both
-// with the same prefix length.
-void compactPair(std::vector<Event>& buf, std::vector<uint64_t>& buf2,
-                 std::vector<Event>& scratch, std::vector<uint64_t>& scratch2,
-                 size_t& pos, size_t threshold) {
-    if (pos >= buf.size()) {
-        buf.clear();
-        buf2.clear();
-        scratch.clear();
-        scratch2.clear();
-        pos = 0;
-        return;
-    }
-    if (pos < threshold) return;
-    scratch.assign(buf.begin() + pos, buf.end());
-    scratch2.assign(buf2.begin() + pos, buf2.end());
-    buf.swap(scratch);
-    buf2.swap(scratch2);
-    pos = 0;
-}
-
-// Top up evsBuf toward (nowMs + lookahead) in bounded slices, then convert
-// up to kMaxConvert events into `pending`. Mirrors PlaybackFeed::advance's
-// fetch + convert phases including the emergency catch-up floor.
+// Top up pendingNotes toward (nowMs + lookahead) in bounded slices via
+// the packed pump (7-double records appended directly — no Event or
+// index-vector staging). Mirrors PlaybackFeed::advance's fetch phases
+// including the emergency catch-up floor.
 GhGameplayEvent convertNote(const gh::Note& n, uint64_t idx) {
     GhGameplayEvent g{};
     g.timeMs = n.time;
@@ -227,8 +204,11 @@ std::string findMetadataJson(const std::string& chartPath) {
     return best.empty() ? first : best;
 }
 
+size_t notePendCap();
+size_t notePendCount(const AbiEngine& eng, int side);
+
 bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
-                    std::string& err) {
+                    std::string& err, bool notesOnly = false) {
     // horizonMs <= 0 keeps the historical fixed lookahead; callers that
     // know their consumption window (e.g. strumline render distance) pass
     // a tighter horizon so resident event counts stay proportional to
@@ -237,12 +217,16 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
     const int64_t endUs =
         int64_t(std::max(0.0, nowMs + lookMs) * 1000.0);
     eng.lastPumpMs = eng.lastConvertMs = 0;
-    // Total undrained backlog: unconverted evsBuf tail + converted
-    // pending tail. Both count against the same budget — counting only
-    // evsBuf let `pending` grow without bound while the caller lagged.
-    const auto backlog = [&eng]() -> size_t {
-        return (eng.evsBuf.size() - eng.bufPos) +
-               (eng.pendingNotes.size() - eng.pendingPos) / 7;
+    // Two feed modes share this loop:
+    //  - notesOnly (the game's hot path): the packed pump appends final
+    //    5-double per-side pend records straight into notePend — no
+    //    pendingNotes staging and no drainPendingNotes pass at all.
+    //  - default (C API / tests): 7-double pending records into
+    //    pendingNotes, later split into notePend by drainPendingNotes.
+    const auto backlog = [&eng, notesOnly]() -> size_t {
+        if (notesOnly)
+            return notePendCount(eng, 0) + notePendCount(eng, 1);
+        return (eng.pendingNotes.size() - eng.pendingPos) / 7;
     };
     {
         const auto p0 = std::chrono::steady_clock::now();
@@ -253,58 +237,104 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
                backlog() < eng.maxBuffered &&
                (eng.fedUs < emergencyUs ? slices < kMaxEmergencySlices
                                         : slices < kMaxFetchSlices)) {
-            if (eng.bufPos >= eng.evsBuf.size()) {
-                eng.evsBuf.clear();
-                eng.idxBuf.clear();
-                eng.bufPos = 0;
-            }
             const int64_t sliceEnd = eng.fedUs < 0
                 ? std::min(endUs, kSliceUs)
                 : std::min(endUs, eng.fedUs + kSliceUs);
-            const size_t before = eng.evsBuf.size();
-            if (!eng.stream->pump(eng.fedUs, sliceEnd, eng.evsBuf,
-                                  eng.idxBuf, err)) {
+            if (notesOnly) {
+                // Hot path: emit final 5-double per-side pend records
+                // straight into notePend. Per-side room = cap minus live
+                // (unconsumed) records; the pump stops at the first
+                // playable event whose side queue is full — the same
+                // backpressure drainPendingNotes used to apply.
+                const size_t live0 = notePendCount(eng, 0);
+                const size_t live1 = notePendCount(eng, 1);
+                const size_t pcap = notePendCap();
+                const size_t room0 =
+                    pcap > live0 ? pcap - live0 : 0;
+                const size_t room1 =
+                    pcap > live1 ? pcap - live1 : 0;
+                if (room0 == 0 && room1 == 0) break;
+                const size_t b0 = eng.notePend[0].size();
+                const size_t b1 = eng.notePend[1].size();
+                eng.notePend[0].reserve(b0 + std::min<size_t>(room0, size_t(1) << 16) * 5);
+                eng.notePend[1].reserve(b1 + std::min<size_t>(room1, size_t(1) << 16) * 5);
+                uint64_t lastIdx = eng.fedIndex;
+                int64_t lastTimeUs = eng.fedUs;
+                bool completed = true;
+                uint64_t stackSum = 0;
+                if (!eng.stream->pumpPackedNotes(
+                        eng.fedUs, sliceEnd, eng.notePend[0],
+                        eng.notePend[1], room0, room1,
+                        eng.fedIndex, lastIdx, lastTimeUs, completed,
+                        stackSum, err)) {
+                    eng.lastPumpMs = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - p0).count();
+                    return false;
+                }
+                const size_t emitted =
+                    (eng.notePend[0].size() - b0 +
+                     eng.notePend[1].size() - b1) / 5;
+                eng.fedEvents += emitted;
+                eng.fedStack += stackSum;
+                if (emitted > 0) {
+                    eng.fedIndex = lastIdx + 1;
+                    if (!completed) {
+                        // Resume after the last emitted record; fedIndex
+                        // dedups same-timestamp runs exactly.
+                        eng.fedUs = lastTimeUs;
+                        break;
+                    }
+                } else if (!completed) {
+                    // No room anywhere — backpressure; wait for the
+                    // consumer to drain before retrying this window.
+                    break;
+                }
+                eng.fedUs = sliceEnd;
+                ++slices;
+                continue;
+            }
+            // Records this slice may append: bounded by the pending cap
+            // and the backlog budget so a dense burst can't overshoot
+            // either queue (a 50 ms slice at ~5M ev/s is ~250k records).
+            const size_t unconv = backlog();
+            size_t room = kMaxPendingEvents > unconv
+                ? kMaxPendingEvents - unconv : 0;
+            const size_t budRoom = eng.maxBuffered > unconv
+                ? eng.maxBuffered - unconv : 0;
+            room = std::min(room, budRoom);
+            if (room == 0) break;
+            eng.pendingNotes.reserve(eng.pendingNotes.size() +
+                std::min<size_t>(room, size_t(1) << 18) * 7);
+            const size_t before = eng.pendingNotes.size();
+            uint64_t lastIdx = eng.fedIndex;
+            bool completed = true;
+            uint64_t stackSum = 0;
+            if (!eng.stream->pumpPacked(eng.fedUs, sliceEnd,
+                                        eng.pendingNotes, room,
+                                        eng.fedIndex, lastIdx, completed,
+                                        stackSum, err)) {
                 eng.lastPumpMs = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - p0).count();
                 return false;
             }
-            eng.fedEvents += eng.evsBuf.size() - before;
+            const size_t emitted = (eng.pendingNotes.size() - before) / 7;
+            eng.fedEvents += emitted;
+            eng.fedStack += stackSum;
+            if (emitted > 0) eng.fedIndex = lastIdx + 1;
+            if (!completed) {
+                // Record cap hit mid-window: resume exactly after the
+                // last emitted record — fedUs = its event time (the
+                // fedIndex cursor dedups the same-timestamp run).
+                // Records are 7 doubles; r[0] sits 7 elements from the end.
+                eng.fedUs = int64_t(
+                    eng.pendingNotes[eng.pendingNotes.size() - 7] * 1000.0);
+                break;
+            }
             eng.fedUs = sliceEnd;
             ++slices;
         }
         eng.lastPumpMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - p0).count();
-    }
-    // Conversion is capped independently: a consumer that stops draining
-    // must not let `pendingNotes` grow past kMaxPendingEvents. Unconverted
-    // events simply stay in evsBuf (time-ordered) until the next call.
-    if (eng.bufPos < eng.evsBuf.size() &&
-        (eng.pendingNotes.size() - eng.pendingPos) / 7 <
-            kMaxPendingEvents) {
-        const auto c0 = std::chrono::steady_clock::now();
-        const size_t stop =
-            std::min(eng.evsBuf.size(), eng.bufPos + kMaxConvert);
-        eng.pendingNotes.reserve(eng.pendingNotes.size() +
-                                 (stop - eng.bufPos) * 7);
-        for (; eng.bufPos < stop; ++eng.bufPos) {
-            const Event& ev = eng.evsBuf[eng.bufPos];
-            eng.fedStack += ev.stack ? ev.stack : 1;
-            const size_t old = eng.pendingNotes.size();
-            eng.pendingNotes.resize(old + 7);
-            double* r = eng.pendingNotes.data() + old;
-            r[0] = double(ev.timeUs) * 0.001;
-            r[1] = double(ev.lane);
-            r[2] = double(ev.side);
-            r[3] = double(ev.lengthUs) * 0.001;
-            r[4] = double(uint32_t(ev.kind) | (uint32_t(ev.flags) << 8) |
-                          (uint32_t(ev.type) << 16));
-            r[5] = double(ev.stack);
-            r[6] = double(eng.idxBuf[eng.bufPos]);
-        }
-        eng.lastConvertMs = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - c0).count();
-        compactPair(eng.evsBuf, eng.idxBuf, eng.evsScratch, eng.idxScratch,
-                    eng.bufPos, kCompactThreshold);
     }
     // Prefetch — anchored at fedUs_ (the real consumption frontier) and
     // bounded by what the chunk LRU can retain. Workers may decode ahead,
@@ -454,8 +484,6 @@ void* gh_engine_open(const char* path, char* err, size_t errLen) {
             return nullptr;
         }
     }
-    eng->evsBuf.reserve(8192);
-    eng->idxBuf.reserve(8192);
     eng->pendingNotes.reserve(8192 * 7);
     // Optional tuning knobs (all off by default):
     //   RAID_EVENT_CAP=<events>  total backlog cap (default 2M)
@@ -660,7 +688,10 @@ int32_t gh_engine_poll_notes(void* engine, double nowMs, double horizonMs) {
 
     std::string err;
     eng.lastErr.clear();
-    if (!gh::raid::pumpAndConvert(eng, nowMs, horizonMs, err)) {
+    // notesOnly: pump emits final 5-double pend records straight into
+    // notePend — pendingNotes stays empty so the drainPendingNotes calls
+    // above/below are no-ops on this path.
+    if (!gh::raid::pumpAndConvert(eng, nowMs, horizonMs, err, true)) {
         eng.lastErr = err;
     } else {
         gh::raid::drainPendingNotes(eng);
@@ -718,12 +749,8 @@ int32_t gh_engine_seek(void* engine, double tMs) {
         return 0;
     }
     eng.fedUs = static_cast<int64_t>(tMs * 1000.0);
+    eng.fedIndex = 0;
     eng.prefetchUs = 0;
-    eng.evsBuf.clear();
-    eng.idxBuf.clear();
-    eng.evsScratch.clear();
-    eng.idxScratch.clear();
-    eng.bufPos = 0;
     eng.pendingNotes.clear();
     eng.pendingNotesScratch.clear();
     eng.pendingPos = 0;
@@ -776,9 +803,11 @@ int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
         (unsigned long long)decodes, (unsigned long long)bytes,
         (unsigned long long)rd.cachedEvents(),
         (unsigned long long)rd.cachedEventCapacity(),
-        (long long)eng.fedUs, eng.pendingNotes.size() / 7,
-        eng.evsBuf.size(),
-        eng.bufPos, eng.lastPumpMs, eng.lastConvertMs,
+        (long long)eng.fedUs,
+        (eng.pendingNotes.size() - eng.pendingPos) / 7,
+        (eng.notePend[0].size() - eng.notePendPos[0] +
+         eng.notePend[1].size() - eng.notePendPos[1]) / 5,
+        eng.pendingPos / 7, eng.lastPumpMs, eng.lastConvertMs,
         rdNs / 1e6, emNs / 1e6, stNs / 1e6,
         (unsigned long long)es.leafInstances.load(),
         (unsigned long long)es.leafFbAbs.load(),
@@ -786,7 +815,7 @@ int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
         (unsigned long long)es.leafFbDecode.load(),
         (unsigned long long)es.uniformSkip.load(),
         (unsigned long long)eng.fedStack,
-        eng.evsBuf.capacity(), eng.pendingNotes.capacity() / 7,
+        eng.maxBuffered, eng.pendingNotes.capacity() / 7,
         (unsigned long long)rd.compiledCacheBytes(),
         rd.decodeSlotsInUse(), eng.stream->prefetchDepth(),
         eng.lastPrefLeadMs);
