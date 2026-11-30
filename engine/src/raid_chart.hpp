@@ -69,7 +69,10 @@ public:
     // Warms the chunks overlapping [startUs, endUs) on worker threads so a
     // later pump() hits the LRU cache. Futures are reaped incrementally on
     // the next pump()/close(); decoded events live only in the cache.
-    void prefetch(int64_t startUs, int64_t endUs);
+    // refillSpanUs bounds the throttled re-warm window; callers pass
+    // their rate-clamped lead so the refill never asks the cache to hold
+    // more than it can (<=0 or >kRefillSpanUs uses the default span).
+    void prefetch(int64_t startUs, int64_t endUs, int64_t refillSpanUs = -1);
     // Outstanding prefetch decode batches (telemetry).
     size_t prefetchDepth() const { return prefetchFuts_.size(); }
     void harvestPrefetch();
@@ -96,9 +99,9 @@ private:
     // throttle because coverage != residency — the LRU evicts.
     int64_t prefetchCoveredUs_ = INT64_MIN;
     std::chrono::steady_clock::time_point lastRefillScan_{};
-    // Refill horizon: comfortably covers the pump's bounded lead (the
-    // rate-clamped fitSec tops out well under this) plus playhead->fedUs
-    // skew, without re-scanning the whole far-future window every call.
+    // Refill horizon cap: comfortably covers the pump's bounded lead at
+    // adequate cache sizes; callers pass a smaller span when the LRU
+    // cannot hold more (the span is clamped to this maximum).
     static constexpr int64_t kRefillSpanUs = 6000000;
 };
 

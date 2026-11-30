@@ -124,6 +124,11 @@ class RaidChartStream
 		RaidProf.begin("stream");
 		RaidEngine.prefetch(engine, nowMs, 16000);
 
+		// Wire each strumline to its engine-side pend queue (0 opponent,
+		// 1 player). Idempotent — pump runs every frame.
+		opponent.raidSide = 0;
+		player.raidSide = 1;
+
 		// Bounded materialization window. The strumlines can only spawn
 		// notes within their render distance, so the engine is asked to
 		// fill only that far ahead (+ margin for frame hitches) instead of
@@ -143,9 +148,10 @@ class RaidChartStream
 			opponent.raidPendingCount() >= getNoteCap();
 
 		// The native side buffers converted events internally; a dense
-		// burst can exceed the 8192-event poll capacity, so drain until
-		// empty (bounded) rather than letting stragglers arrive a frame
-		// late and get skipped as "past" notes.
+		// burst can exceed one poll's pump slice, so poll until empty
+		// (bounded). Delivered notes land directly in the engine's
+		// per-side pend queues — the strumlines read them natively in
+		// updateNotes, so there is no per-event copy on this path at all.
 		var polled:Int = 0;
 		if (!capped)
 		{
@@ -154,36 +160,6 @@ class RaidChartStream
 				var n:Int = RaidEngine.pollH(engine, nowMs, horizonMs);
 				if (n <= 0) break;
 				polled += n;
-			// Bulk-read path: one native buffer, 6 doubles/event —
-			// replaces ~8 extern calls per event on dense charts.
-			var flat = RaidEngine.eventsFlat();
-			for (i in 0...n)
-			{
-				var b:Int = i * 7;
-				// kind 0 = note; camera/character/stage events are not
-				// produced by the backend yet.
-				if (flat[b + 4] != 0) continue;
-
-				var lane:Int = Std.int(flat[b + 1]);
-				if (lane < 0 || lane > 3) continue; // 4K strumlines only
-
-				var side:Int = Std.int(flat[b + 2]);
-				var target:Strumline = side == 1 ? player : side == 0 ? opponent : null;
-				if (target == null) continue; // gf notes: no third strumline
-
-				// Deferred materialization: events enter the strumline as
-				// primitives — no SongNoteData is allocated here. The
-				// strumline drain decides judge-record vs sprite path and
-				// only then constructs the object (or never, for notes
-				// that auto-resolve).
-				// data = strumlineIndex * 4 + direction.
-				var data:Int = (side == 1 ? 0 : 4) + lane;
-				// Stacked notes: one press hits the whole stack; score,
-				// combo and note counts multiply by it downstream.
-				target.addRaidPending(
-					flat[b], data, flat[b + 3],
-					Std.int(Math.max(1.0, flat[b + 5])), flat[b + 6]);
-			}
 			}
 		}
 

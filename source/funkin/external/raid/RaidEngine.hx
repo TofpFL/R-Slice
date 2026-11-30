@@ -60,6 +60,28 @@ extern class RaidEngine
 	@:native("rs_events_flat")
 	public static function eventsFlat():cpp.Pointer<Float>;
 
+	/**
+	 * Strumline pend queue inside the engine: `pendPtr(side)` returns a
+	 * pointer to the first unconsumed 5-double record
+	 * [timeMs, data, lengthMs, stack, id] (data = strumlineIndex*4+lane,
+	 * stack clamped >= 1) and `pendCount(side)` the record count.
+	 * side: 0 opponent, 1 player. The pointer stays valid until the next
+	 * pollH/pendConsume — fetch both together each frame.
+	 */
+	@:native("rs_pend_ptr")
+	public static function pendPtr(side:Int):cpp.Pointer<Float>;
+
+	@:native("rs_pend_count")
+	public static function pendCount(side:Int):Int;
+
+	/** Drops `count` records from the front of `side`'s pend queue. */
+	@:native("rs_pend_consume")
+	public static function pendConsume(side:Int, count:Int):Void;
+
+	/** Empties both sides' pend queues (seek/reset). */
+	@:native("rs_pend_clear")
+	public static function pendClear():Void;
+
 	/** Rewinds the stream cursor to `tMs`. Buffered events are dropped. */
 	@:native("rs_engine_seek")
 	public static function seek(engine:cpp.Pointer<cpp.Void>, tMs:Float):Int;

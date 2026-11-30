@@ -27,6 +27,16 @@ double rs_event_field(int index, int field);
 // until the next poll; index as ptr[eventIndex * 6 + field]. Bulk-read
 // path — preferred over rs_event_field for hot loops.
 const double* rs_events_flat();
+// Strumline pend queues live inside the engine: gh_engine_poll_notes
+// appends playable notes (5 doubles/record [timeMs, data, lengthMs,
+// stack, id], data = strumlineIndex*4+lane) and the strumline consumes
+// them through these accessors. side: 0 opponent, 1 player.
+// rs_pend_ptr is valid until the next poll/consume; pair it with
+// rs_pend_count taken at the same moment.
+const double* rs_pend_ptr(int side);
+int           rs_pend_count(int side);
+void          rs_pend_consume(int side, int count);
+void          rs_pend_clear();
 
 // Rewind the stream cursor; buffered events are dropped.
 int rs_engine_seek(void* eng, double tMs);

@@ -40,7 +40,7 @@ constexpr size_t kMaxConvert = 32768;
 // Pumped-but-unconverted + converted-but-undrained event backlog cap,
 // counted TOGETHER so total buffered events stay bounded regardless of
 // where they sit in the pipeline. evsBuf+idxBuf cost ~32 B/event,
-// pending ~48 B/event; 2M mixed ≈ 80-96 MiB worst case. Past this the
+// pendingNotes ~56 B/event; 2M mixed ≈ 100-130 MiB worst case. Past this the
 // pump stalls (fedUs preserved) instead of growing without bound — a
 // lagging song beats an OOM freeze. (Previously only the unconverted
 // half was counted, so `pending` could grow without limit while the
@@ -95,10 +95,25 @@ struct AbiEngine {
     // physical event count (e.g. 173M events -> 11T notes on e404c).
     uint64_t fedStack = 0;
 
-    // Converted-but-undrained events awaiting the caller's buffer.
-    std::vector<GhGameplayEvent> pending;
-    std::vector<GhGameplayEvent> pendingScratch;
-    size_t pendingPos = 0;
+    // Converted-but-undrained events awaiting the caller's buffer, stored
+    // as packed 7-double records (fully lossless vs GhGameplayEvent):
+    //   [timeMs, lane, side, lengthMs, packedKFT, stack, id]
+    // packedKFT = noteKind | noteFlags<<8 | noteType<<16 — exact in a
+    // double. kind is always GH_EVENT_NOTE and aux always 0 for engine
+    // events. The hot poll_notes path packs straight from these records;
+    // the C API drain reconstructs GhGameplayEvent on demand (cold path).
+    std::vector<double> pendingNotes;
+    std::vector<double> pendingNotesScratch;
+    size_t pendingPos = 0;  // element cursor into pendingNotes (x7 per rec)
+
+    // Post-delivery per-side note pend — the strumline's pending queue,
+    // kept native so the hot path never copies records into Haxe arrays.
+    // 5 doubles per record: [timeMs, data, lengthMs, stack, id] where
+    // data = sideIndex*4 + lane (0 opponent -> 4+lane, 1 player -> lane).
+    // Appended by gh_engine_poll_notes, consumed by gh_engine_pend_consume.
+    std::vector<double> notePend[2];
+    std::vector<double> notePendScratch[2];
+    size_t notePendPos[2] = {0, 0};
     size_t maxBuffered = kMaxBufferedEvents;
 
     double lastPumpMs = 0, lastConvertMs = 0;
@@ -120,22 +135,6 @@ namespace {
 
 void setErr(char* err, size_t len, const std::string& msg) {
     if (err && len) std::snprintf(err, len, "%s", msg.c_str());
-}
-
-GhGameplayEvent convert(const Event& e, uint64_t globalIdx) {
-    GhGameplayEvent g{};
-    g.timeMs = double(e.timeUs) / 1000.0;
-    g.kind = GH_EVENT_NOTE;
-    g.lane = e.lane;
-    g.side = e.side;
-    g.lengthMs = float(double(e.lengthUs) / 1000.0);
-    g.noteKind = e.kind;
-    g.noteFlags = e.flags;
-    g.noteType = e.type;
-    g.stack = e.stack;
-    g.aux = 0;
-    g.id = globalIdx;
-    return g;
 }
 
 // Reclaim the consumed prefix of a vector+cursor pair by moving the live
@@ -243,7 +242,7 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
     // evsBuf let `pending` grow without bound while the caller lagged.
     const auto backlog = [&eng]() -> size_t {
         return (eng.evsBuf.size() - eng.bufPos) +
-               (eng.pending.size() - eng.pendingPos);
+               (eng.pendingNotes.size() - eng.pendingPos) / 7;
     };
     {
         const auto p0 = std::chrono::steady_clock::now();
@@ -277,18 +276,30 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
             std::chrono::steady_clock::now() - p0).count();
     }
     // Conversion is capped independently: a consumer that stops draining
-    // must not let `pending` grow past kMaxPendingEvents. Unconverted
+    // must not let `pendingNotes` grow past kMaxPendingEvents. Unconverted
     // events simply stay in evsBuf (time-ordered) until the next call.
     if (eng.bufPos < eng.evsBuf.size() &&
-        eng.pending.size() - eng.pendingPos < kMaxPendingEvents) {
+        (eng.pendingNotes.size() - eng.pendingPos) / 7 <
+            kMaxPendingEvents) {
         const auto c0 = std::chrono::steady_clock::now();
         const size_t stop =
             std::min(eng.evsBuf.size(), eng.bufPos + kMaxConvert);
-        eng.pending.reserve(eng.pending.size() + (stop - eng.bufPos));
+        eng.pendingNotes.reserve(eng.pendingNotes.size() +
+                                 (stop - eng.bufPos) * 7);
         for (; eng.bufPos < stop; ++eng.bufPos) {
             const Event& ev = eng.evsBuf[eng.bufPos];
             eng.fedStack += ev.stack ? ev.stack : 1;
-            eng.pending.push_back(convert(ev, eng.idxBuf[eng.bufPos]));
+            const size_t old = eng.pendingNotes.size();
+            eng.pendingNotes.resize(old + 7);
+            double* r = eng.pendingNotes.data() + old;
+            r[0] = double(ev.timeUs) * 0.001;
+            r[1] = double(ev.lane);
+            r[2] = double(ev.side);
+            r[3] = double(ev.lengthUs) * 0.001;
+            r[4] = double(uint32_t(ev.kind) | (uint32_t(ev.flags) << 8) |
+                          (uint32_t(ev.type) << 16));
+            r[5] = double(ev.stack);
+            r[6] = double(eng.idxBuf[eng.bufPos]);
         }
         eng.lastConvertMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - c0).count();
@@ -326,7 +337,8 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
         // Anchor at fedUs (not 0): prefetch re-requests the whole
         // [fedUs, fedUs+lead] window each call so chunks evicted during
         // stalls get re-warmed; chunks behind fedUs are already consumed.
-        eng.stream->prefetch(std::max<int64_t>(eng.fedUs, 0), targetUs);
+        eng.stream->prefetch(std::max<int64_t>(eng.fedUs, 0), targetUs,
+                             int64_t(leadMs * 1000.0));
         eng.lastPrefFedEvents = eng.fedEvents;
         eng.lastPrefFedUs = eng.fedUs;
         eng.lastPrefLeadMs = leadMs;
@@ -335,17 +347,82 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
     return true;
 }
 
+// Rebuild a GhGameplayEvent from a packed pending record. kind is always
+// GH_EVENT_NOTE and aux always 0 — both were constants in convert().
+GhGameplayEvent reconstructNoteRec(const double* r) {
+    GhGameplayEvent g;
+    g.timeMs = r[0];
+    g.kind = GH_EVENT_NOTE;
+    g.lane = int32_t(r[1]);
+    g.side = int32_t(r[2]);
+    g.lengthMs = float(r[3]);
+    const uint32_t kft = uint32_t(r[4]);
+    g.noteKind = uint8_t(kft & 0xFF);
+    g.noteFlags = uint8_t((kft >> 8) & 0xFF);
+    g.noteType = uint16_t((kft >> 16) & 0xFFFF);
+    g.stack = uint16_t(r[5]);
+    g.aux = 0;
+    g.id = uint64_t(r[6]);
+    return g;
+}
+
 size_t drainPending(AbiEngine& eng, GhGameplayEvent* buf, size_t capacity) {
-    const size_t avail = eng.pending.size() - eng.pendingPos;
+    const size_t avail = (eng.pendingNotes.size() - eng.pendingPos) / 7;
     const size_t n = std::min(avail, capacity);
-    if (n) {
-        std::memcpy(buf, eng.pending.data() + eng.pendingPos,
-                    n * sizeof(GhGameplayEvent));
-        eng.pendingPos += n;
-    }
-    compactPrefix(eng.pending, eng.pendingScratch, eng.pendingPos,
-                  kCompactThreshold);
+    const double* src = eng.pendingNotes.data() + eng.pendingPos;
+    for (size_t i = 0; i < n; ++i)
+        buf[i] = reconstructNoteRec(src + i * 7);
+    eng.pendingPos += n * 7;
+    compactPrefix(eng.pendingNotes, eng.pendingNotesScratch, eng.pendingPos,
+                  kCompactThreshold * 7);
     return n;
+}
+
+// Per-side pend record cap (records, not bytes). Matches the strumline's
+// noteCap (RAID_NOTE_CAP, default 131072) so native backpressure engages
+// at the same boundary the Haxe `capped` check uses — a larger native
+// cap just lets the queue overshoot into bursty drain spikes.
+size_t notePendCap() {
+    static const size_t cap = [] {
+        const char* e = std::getenv("RAID_NOTE_CAP");
+        const long v = e ? std::strtol(e, nullptr, 10) : 0;
+        return size_t(v > 0 ? std::min<long>(v, 1 << 20) : 131072);
+    }();
+    return cap;
+}
+
+size_t notePendCount(const AbiEngine& eng, int side) {
+    return (eng.notePend[side].size() - eng.notePendPos[side]) / 5;
+}
+
+// Drains pending records into the per-side notePend queues, preserving
+// per-side time order. Stops at the first playable note whose side pend
+// is full — everything before it is consumed (dropped events included),
+// everything from it on stays pending for the next call.
+void drainPendingNotes(AbiEngine& eng) {
+    const size_t avail = (eng.pendingNotes.size() - eng.pendingPos) / 7;
+    const double* src = eng.pendingNotes.data() + eng.pendingPos;
+    const size_t cap = notePendCap();
+    size_t i = 0;
+    for (; i < avail; ++i) {
+        const double* r = src + i * 7;
+        const int lane = int32_t(r[1]);
+        const int side = int32_t(r[2]);
+        if (lane < 0 || lane > 3 || (side != 0 && side != 1)) continue;
+        if (notePendCount(eng, side) >= cap) break;
+        std::vector<double>& pend = eng.notePend[side];
+        const size_t old = pend.size();
+        pend.resize(old + 5);
+        double* f = pend.data() + old;
+        f[0] = r[0];
+        f[1] = double((side == 1 ? 0 : 4) + lane);
+        f[2] = r[3];
+        f[3] = r[5] > 1.0 ? r[5] : 1.0;
+        f[4] = r[6];
+    }
+    eng.pendingPos += i * 7;
+    compactPrefix(eng.pendingNotes, eng.pendingNotesScratch, eng.pendingPos,
+                  kCompactThreshold * 7);
 }
 
 }  // namespace
@@ -379,7 +456,7 @@ void* gh_engine_open(const char* path, char* err, size_t errLen) {
     }
     eng->evsBuf.reserve(8192);
     eng->idxBuf.reserve(8192);
-    eng->pending.reserve(8192);
+    eng->pendingNotes.reserve(8192 * 7);
     // Optional tuning knobs (all off by default):
     //   RAID_EVENT_CAP=<events>  total backlog cap (default 2M)
     //   RAID_CACHE_MB=<MiB>      chunk-LRU memory budget (default 128)
@@ -543,6 +620,90 @@ size_t gh_engine_poll_h(void* engine, GhGameplayEvent* buf, size_t capacity,
                           capacity, nowMs, horizonMs);
 }
 
+int32_t gh_engine_poll_notes(void* engine, double nowMs, double horizonMs) {
+    if (!engine) return 0;
+    auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
+    const size_t before =
+        eng.notePend[0].size() + eng.notePend[1].size();
+    gh::raid::drainPendingNotes(eng);
+
+    if (!eng.stream) {
+        // JSON engine: materialized notes in time order, packed directly.
+        const double horizon =
+            std::max(0.0, nowMs + (horizonMs > 0 ? horizonMs
+                                                 : gh::raid::kLookaheadMs));
+        const auto& notes = eng.jsonChart.notes;
+        const size_t pcap = gh::raid::notePendCap();
+        while (eng.jsonCursor < notes.size() &&
+               notes[eng.jsonCursor].time <= horizon) {
+            const gh::Note& n = notes[eng.jsonCursor];
+            if (n.lane <= 3 && (n.side == 0 || n.side == 1) &&
+                gh::raid::notePendCount(eng, n.side) < pcap) {
+                std::vector<double>& pend = eng.notePend[n.side];
+                const size_t old = pend.size();
+                pend.resize(old + 5);
+                double* f = pend.data() + old;
+                f[0] = n.time;
+                f[1] = double((n.side == 1 ? 0 : 4) + n.lane);
+                f[2] = n.length;
+                f[3] = double(n.stack > 0 ? n.stack : 1);
+                f[4] = double(eng.jsonCursor);
+            } else if (n.lane <= 3 && (n.side == 0 || n.side == 1)) {
+                break;  // pend full — leave cursor for next call
+            }
+            eng.fedStack += n.stack ? n.stack : 1;
+            ++eng.jsonCursor;
+        }
+        return int32_t((eng.notePend[0].size() + eng.notePend[1].size() -
+                        before) / 5);
+    }
+
+    std::string err;
+    eng.lastErr.clear();
+    if (!gh::raid::pumpAndConvert(eng, nowMs, horizonMs, err)) {
+        eng.lastErr = err;
+    } else {
+        gh::raid::drainPendingNotes(eng);
+    }
+    return int32_t((eng.notePend[0].size() + eng.notePend[1].size() -
+                    before) / 5);
+}
+
+const double* gh_engine_pend_data(void* engine, int32_t side) {
+    if (!engine || side < 0 || side > 1) return nullptr;
+    auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
+    // notePendPos is an element cursor (5 doubles per record) — no *5 here.
+    if (gh::raid::notePendCount(eng, side) == 0) return nullptr;
+    return eng.notePend[side].data() + eng.notePendPos[side];
+}
+
+int32_t gh_engine_pend_count(void* engine, int32_t side) {
+    if (!engine || side < 0 || side > 1) return 0;
+    auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
+    return int32_t(gh::raid::notePendCount(eng, side));
+}
+
+void gh_engine_pend_consume(void* engine, int32_t side, int32_t count) {
+    if (!engine || side < 0 || side > 1 || count <= 0) return;
+    auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
+    const size_t avail = gh::raid::notePendCount(eng, side);
+    const size_t n = std::min<size_t>(avail, size_t(count));
+    eng.notePendPos[side] += n * 5;
+    gh::raid::compactPrefix(eng.notePend[side], eng.notePendScratch[side],
+                            eng.notePendPos[side],
+                            gh::raid::kCompactThreshold * 5);
+}
+
+void gh_engine_pend_clear(void* engine) {
+    if (!engine) return;
+    auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
+    for (int s = 0; s < 2; ++s) {
+        eng.notePend[s].clear();
+        eng.notePendScratch[s].clear();
+        eng.notePendPos[s] = 0;
+    }
+}
+
 int32_t gh_engine_seek(void* engine, double tMs) {
     if (!engine) return -1;
     auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
@@ -563,9 +724,14 @@ int32_t gh_engine_seek(void* engine, double tMs) {
     eng.evsScratch.clear();
     eng.idxScratch.clear();
     eng.bufPos = 0;
-    eng.pending.clear();
-    eng.pendingScratch.clear();
+    eng.pendingNotes.clear();
+    eng.pendingNotesScratch.clear();
     eng.pendingPos = 0;
+    for (int s = 0; s < 2; ++s) {
+        eng.notePend[s].clear();
+        eng.notePendScratch[s].clear();
+        eng.notePendPos[s] = 0;
+    }
     eng.stream->resetPrefetch();
     return 0;
 }
@@ -583,7 +749,8 @@ void gh_engine_prefetch(void* engine, double tMs, double horizonMs) {
     const int64_t startUs = eng.fedUs > 0 ? std::max(playheadUs, eng.fedUs)
                                           : playheadUs;
     eng.stream->prefetch(startUs,
-                         static_cast<int64_t>((tMs + horizonMs) * 1000.0));
+                         static_cast<int64_t>((tMs + horizonMs) * 1000.0),
+                         int64_t(eng.lastPrefLeadMs * 1000.0));
 }
 
 int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
@@ -609,7 +776,8 @@ int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
         (unsigned long long)decodes, (unsigned long long)bytes,
         (unsigned long long)rd.cachedEvents(),
         (unsigned long long)rd.cachedEventCapacity(),
-        (long long)eng.fedUs, eng.pending.size(), eng.evsBuf.size(),
+        (long long)eng.fedUs, eng.pendingNotes.size() / 7,
+        eng.evsBuf.size(),
         eng.bufPos, eng.lastPumpMs, eng.lastConvertMs,
         rdNs / 1e6, emNs / 1e6, stNs / 1e6,
         (unsigned long long)es.leafInstances.load(),
@@ -618,7 +786,7 @@ int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
         (unsigned long long)es.leafFbDecode.load(),
         (unsigned long long)es.uniformSkip.load(),
         (unsigned long long)eng.fedStack,
-        eng.evsBuf.capacity(), eng.pending.capacity(),
+        eng.evsBuf.capacity(), eng.pendingNotes.capacity() / 7,
         (unsigned long long)rd.compiledCacheBytes(),
         rd.decodeSlotsInUse(), eng.stream->prefetchDepth(),
         eng.lastPrefLeadMs);

@@ -298,9 +298,16 @@ bool ChartStream::pump(int64_t startUs, int64_t endUs, std::vector<Event>& out,
     return reader_.rangeWindow(startUs, endUs, out, indices, err);
 }
 
-void ChartStream::prefetch(int64_t startUs, int64_t endUs) {
+void ChartStream::prefetch(int64_t startUs, int64_t endUs,
+                           int64_t refillSpanUs) {
     if (!reader_.isOpen() || endUs <= startUs) return;
     const Info& info = reader_.info();
+    // The refill window is the caller's rate-clamped lead: asking the
+    // cache to re-warm more song-time than it can hold just churns
+    // decode->evict->redecode (the 128 MiB E404C thrash: em=174s).
+    const int64_t refillSpan =
+        refillSpanUs > 0 ? std::min(refillSpanUs, kRefillSpanUs)
+                         : kRefillSpanUs;
 
     // Enqueue decode-warm tasks for every chunk overlapping [loUs, hiUs).
     // warmChunk's cacheFind makes resident chunks nearly free (hash lookup
@@ -360,7 +367,7 @@ void ChartStream::prefetch(int64_t startUs, int64_t endUs) {
     if (now - lastRefillScan_ >= std::chrono::milliseconds(300)) {
         lastRefillScan_ = now;
         enqueue(startUs,
-                std::min({endUs, startUs + kRefillSpanUs, tailLo}));
+                std::min({endUs, startUs + refillSpan, tailLo}));
     }
 }
 
@@ -488,7 +495,8 @@ bool PlaybackFeed::advance(double songMs, Session& session, int keys,
         // call fedUs_ is ~0 so the startup window still warms on workers.
         const int64_t targetUs = std::max<int64_t>(fedUs_, 0) +
                                  int64_t(prefetchMs * 1000.0);
-        stream_->prefetch(std::max<int64_t>(fedUs_, 0), targetUs);
+        stream_->prefetch(std::max<int64_t>(fedUs_, 0), targetUs,
+                          int64_t(prefetchMs * 1000.0));
         lastPrefFedEvents_ = fedEvents_;
         lastPrefFedUs_ = fedUs_;
         prefetchUs_ = endUs + int64_t(prefetchMs * 500.0);

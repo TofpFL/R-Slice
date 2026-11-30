@@ -12,21 +12,31 @@ constexpr int kMaxEvents = 8192;
 // Fields per event in g_flat, matching the order RaidChartStream.pump reads:
 // [timeMs, lane, side, lengthMs, kind, stack, id]. Haxe Float == C double.
 constexpr int kFlatFields = 7;
-
 GhGameplayEvent g_events[kMaxEvents];
 double g_flat[kMaxEvents * kFlatFields];
 int g_count = 0;
+// The engine handle behind the pend accessors. The bridge already keeps
+// poll results in file-statics (single-engine assumption), so tracking
+// the last opened handle here matches that contract.
+void* g_eng = nullptr;
 
 }  // namespace
 
 void* rs_engine_open(const char* path) {
     char err[256] = {};
     void* eng = gh_engine_open(path, err, sizeof(err));
-    if (!eng) std::fprintf(stderr, "[raid] open failed: %s\n", err);
+    if (!eng) {
+        std::fprintf(stderr, "[raid] open failed: %s\n", err);
+        return nullptr;
+    }
+    g_eng = eng;
     return eng;
 }
 
-void rs_engine_close(void* eng) { gh_engine_close(eng); }
+void rs_engine_close(void* eng) {
+    if (eng == g_eng) g_eng = nullptr;
+    gh_engine_close(eng);
+}
 
 static int pollImpl(void* eng, double nowMs, double horizonMs, bool useHorizon) {
     if (!eng) return 0;
@@ -47,10 +57,27 @@ static int pollImpl(void* eng, double nowMs, double horizonMs, bool useHorizon) 
     return g_count;
 }
 
+// Strumline pend accessors — the queues live inside the engine now, so
+// these forward to it. side: 0 opponent, 1 player.
+const double* rs_pend_ptr(int side) { return gh_engine_pend_data(g_eng, side); }
+
+int rs_pend_count(int side) { return gh_engine_pend_count(g_eng, side); }
+
+void rs_pend_consume(int side, int count) {
+    gh_engine_pend_consume(g_eng, side, count);
+}
+
+void rs_pend_clear() { gh_engine_pend_clear(g_eng); }
+
 int rs_engine_poll(void* eng, double nowMs) { return pollImpl(eng, nowMs, 0.0, false); }
 
 int rs_engine_poll_h(void* eng, double nowMs, double horizonMs) {
-    return pollImpl(eng, nowMs, horizonMs, true);
+    if (!eng) return 0;
+    // Packed-note drain: the engine appends playable notes straight into
+    // its internal per-side pend queues — no GhGameplayEvent staging, no
+    // flat-array transform, no copy into Haxe arrays. This is the hot
+    // path (~4.5M events/s on dense charts).
+    return int(gh_engine_poll_notes(eng, nowMs, horizonMs));
 }
 
 const double* rs_events_flat() { return g_flat; }

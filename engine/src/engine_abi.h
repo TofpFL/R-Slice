@@ -83,6 +83,30 @@ size_t gh_engine_poll(void* engine, GhGameplayEvent* buf, size_t capacity,
 size_t gh_engine_poll_h(void* engine, GhGameplayEvent* buf, size_t capacity,
                         double nowMs, double horizonMs);
 
+// Packed-note variant of gh_engine_poll_h for hosts that only need the
+// playable-note stream (the FNF strumline path). Drains the same pending
+// queue and pumps identically, but appends playable notes directly into
+// the engine's internal per-side pend queues as 5-double records:
+//   [timeMs, data, lengthMs, stack, id]
+// where data = sideIndex * 4 + lane. side 0 = opponent (data 4+lane),
+// side 1 = player (data lane). Non-note events and gf/invalid-lane notes
+// are dropped. Appending stops when a side's pend reaches the internal
+// cap; the remainder stays pending for the next call (backpressure).
+// Returns the total records appended this call.
+int32_t gh_engine_poll_notes(void* engine, double nowMs, double horizonMs);
+
+// Strumline-facing accessors for the pend queues filled by
+// gh_engine_poll_notes. gh_engine_pend_info returns a pointer to the
+// first unconsumed record of `side` (0 opponent, 1 player) and the number
+// of unconsumed records; the pointer is valid until the next poll or
+// consume on this engine. gh_engine_pend_consume drops `count` records
+// from the front of that side's queue. gh_engine_pend_clear empties both
+// sides (seek/reset). All are no-ops on null/bad handles.
+const double* gh_engine_pend_data(void* engine, int32_t side);
+int32_t gh_engine_pend_count(void* engine, int32_t side);
+void gh_engine_pend_consume(void* engine, int32_t side, int32_t count);
+void gh_engine_pend_clear(void* engine);
+
 // Rewind for restart / practice / scrub. Returns 0 on success.
 int32_t gh_engine_seek(void* engine, double tMs);
 
