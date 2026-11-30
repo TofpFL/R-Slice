@@ -193,6 +193,10 @@ class RaidChartStream
 				' oppPend=' + opponent.raidPendingCount() +
 				' playerSprites=' + player.notes.members.length +
 				' oppSprites=' + opponent.notes.members.length +
+				' qP=' + (player.raidQHead < 0 ? "-" : '' + Std.int(player.raidQHead - nowMs)) +
+				'/' + (player.raidQTail < 0 ? "-" : '' + Std.int(player.raidQTail - nowMs)) +
+				' qO=' + (opponent.raidQHead < 0 ? "-" : '' + Std.int(opponent.raidQHead - nowMs)) +
+				'/' + (opponent.raidQTail < 0 ? "-" : '' + Std.int(opponent.raidQTail - nowMs)) +
 				' cache{' + stats + '}' +
 				framePercentiles() + RaidProf.reportAndReset());
 			logCalls(nowMs);

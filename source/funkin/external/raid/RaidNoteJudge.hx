@@ -86,6 +86,23 @@ class RaidNoteJudge
 	var runStack:Float = 0;
 	var runEvents:Int = 0;
 
+	/**
+	 * Aggregate accounting for records the engine expired out of the pend
+	 * queue before they reached this judge (the past-due band
+	 * [songStart, hitWindowStart)). Previously these were silently
+	 * dropped with no miss/hit outcome. They accumulate here and flush as
+	 * a single run at the top of the next tick — strictly older than
+	 * every record in datas[], so ordering is preserved. Tallies are
+	 * stack-linear, identical to per-note judging.
+	 */
+	var expActive:Bool = false;
+	var expStack:Float = 0;
+	var expEvents:Int = 0;
+	var expFirstT:Float = 0;
+	var expLastT:Float = 0;
+	var expData:Int = 0;
+	var expUid:Float = 0;
+
 	/** Same-direction run boundary: gap larger than this starts a run. */
 	static inline var RUN_GAP_MS:Float = 10.0;
 
@@ -123,6 +140,9 @@ class RaidNoteJudge
 		runUid = 0;
 		predHits = predMisses = actHits = actMisses = mismatches = 0;
 		lastLogPos = -999999;
+		expActive = false;
+		expStack = 0;
+		expEvents = 0;
 	}
 
 	/**
@@ -156,6 +176,57 @@ class RaidNoteJudge
 		puid.push(uid);
 		sprites.push(null);
 		checked.push(false);
+	}
+
+	/**
+	 * Accumulate an engine-expired band for aggregate judging. Called from
+	 * `Strumline.updateNotes` after `pendExpire` reports records dropped
+	 * in [songStart, hitWindowStart) — past-due for the controlled side
+	 * (miss) and long-due for auto sides (hit). Flushed as one run at the
+	 * next `tick`, before any live record resolves.
+	 */
+	public function addExpired(stackSum:Float, nEvents:Int, firstT:Float, lastT:Float, firstData:Float, firstUid:Float):Void
+	{
+		if (STRICT || nEvents <= 0 || stackSum <= 0) return;
+		if (!expActive)
+		{
+			expActive = true;
+			expFirstT = firstT;
+			expData = Std.int(firstData);
+			expUid = firstUid;
+		}
+		expStack += stackSum;
+		expEvents += nEvents;
+		expLastT = lastT;
+	}
+
+	/**
+	 * Resolve accumulated expired records as one aggregate run via the
+	 * same `raidJudgeRun` path live runs use — miss tallies for the
+	 * controlled side, auto-hit counters for auto sides.
+	 */
+	function flushExpired(isControlled:Bool):Void
+	{
+		if (!expActive) return;
+		expActive = false;
+		var stackSum:Float = expStack;
+		var nEvents:Int = expEvents;
+		var t:Float = expLastT;
+		var d:Int = expData % Strumline.KEY_COUNT;
+		if (d < 0) d += Strumline.KEY_COUNT;
+		var data:Int = expData;
+		var uid:Float = expUid;
+		expStack = 0;
+		expEvents = 0;
+		if (stackSum <= 0) return;
+		RaidProf.count("jflush");
+		var ps:PlayState = PlayState.instance;
+		if (ps != null)
+		{
+			RaidProf.begin("jrun");
+			ps.raidJudgeRun(strumline, isControlled, t, d, data, stackSum, nEvents, uid);
+			RaidProf.end("jrun");
+		}
 	}
 
 	/** Direction (`data % strumlineSize`) of record `i` without materializing. */
@@ -274,9 +345,16 @@ class RaidNoteJudge
 		lastTickPos = songPosition;
 
 		batchActive = !STRICT;
+		RaidProf.begin("jresolve");
+		// Expired-queue aggregates resolve first — strictly older than
+		// every live record, so run ordering stays chronological.
+		flushExpired(isControlled);
 		if (batchActive) batchResolve(songPosition, isControlled);
 		else legacyTick(songPosition, isControlled);
+		RaidProf.end("jresolve");
+		RaidProf.begin("jcompact");
 		compact(songPosition);
+		RaidProf.end("jcompact");
 	}
 
 	/**
@@ -387,10 +465,15 @@ class RaidNoteJudge
 		runStack = 0;
 		runEvents = 0;
 		if (stackSum <= 0) return;
+		RaidProf.count("jflush");
 		var ps:PlayState = PlayState.instance;
 		if (ps != null)
+		{
+			RaidProf.begin("jrun");
 			ps.raidJudgeRun(strumline, isControlled, runTime, runDir,
 				runData, stackSum, nEvents, uid);
+			RaidProf.end("jrun");
+		}
 	}
 
 	function compact(songPosition:Float):Void
@@ -426,6 +509,7 @@ class RaidNoteJudge
 		if (scanCursor < head) scanCursor = head;
 		if (head >= 32768)
 		{
+			RaidProf.count("jsplice", head);
 			var removed:Int = head;
 			datas.splice(0, head);
 			times.splice(0, head);

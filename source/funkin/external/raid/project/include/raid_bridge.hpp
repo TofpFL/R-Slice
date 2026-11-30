@@ -38,6 +38,15 @@ int           rs_pend_count(int side);
 void          rs_pend_consume(int side, int count);
 void          rs_pend_clear();
 
+// Drops the expired prefix of `side`'s pend queue natively — the same set
+// the strumline drain would skip record-by-record (t < songStartMs ||
+// t < hitWindowMs). Returns a pointer to 7 doubles:
+// [judgedCount, stackSum, firstTimeMs, lastTimeMs, silentCount,
+//  firstData, firstUid] describing the judged band
+// [songStartMs, hitWindowMs) so the judge can apply aggregate
+// miss/auto-hit accounting. Static storage — read before the next call.
+const double* rs_pend_expire(int side, double songStartMs, double hitWindowMs);
+
 // Rewind the stream cursor; buffered events are dropped.
 int rs_engine_seek(void* eng, double tMs);
 

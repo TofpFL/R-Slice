@@ -231,6 +231,11 @@ class Strumline extends FlxSpriteGroup
    */
   public var raidJudge:Null<RaidNoteJudge> = null;
 
+  /** Queue-window diagnostics (ms): oldest queued record time and last
+   *  examined record time from the most recent pend drain. -1 = empty. */
+  public var raidQHead:Float = -1;
+  public var raidQTail:Float = -1;
+
   /**
    * Indicates which keys are pressed for which directions.
    * The direction is pressed as long as at least one key is held,
@@ -647,19 +652,45 @@ class Strumline extends FlxSpriteGroup
     #if (cpp && (windows || android))
     if (raidSide >= 0)
     {
+      RaidProf.begin("sdrain");
+      // Expired-prefix fast path: records the drain would skip one-by-one
+      // (t < songStart || t < hitWindowStart) are dropped natively in one
+      // pass. The judged band [songStart, hitWindowStart) is reported to
+      // the judge as an aggregate miss/auto-hit run — identical tallies
+      // to per-note judging, and no longer silently dropped. Strict mode
+      // and compareMode keep the per-record reference path.
+      if (raidJudge != null && !raidJudge.compareMode && !RaidNoteJudge.STRICT)
+      {
+        var ex = RaidEngine.pendExpire(raidSide, songStart, hitWindowStart);
+        if (ex != null)
+        {
+          var eJudged:Int = Std.int(ex[0]);
+          if (eJudged > 0)
+            raidJudge.addExpired(ex[1], eJudged, ex[2], ex[3], ex[5], ex[6]);
+          RaidProf.count("sexp", eJudged + Std.int(ex[4]));
+        }
+      }
       var pendN:Int = RaidEngine.pendCount(raidSide);
+      raidQHead = -1;
+      raidQTail = -1;
       if (pendN > 0)
       {
         var pp = RaidEngine.pendPtr(raidSide);
+        raidQHead = pp[0];
         var pi:Int = 0;
+        var sdrained:Int = 0;
+        var sskipped:Int = 0;
+        var smaterialized:Int = 0;
         while (pi < pendN)
         {
           var pb:Int = pi * 5;
           var pt:Float = pp[pb];
+          raidQTail = pt;
           if (pt < songStart || pt < hitWindowStart)
           {
             // Note is in the past, skip it.
             pi++;
+            sskipped++;
             continue;
           }
           if (pt > renderWindowStart) break; // too far ahead to render
@@ -680,6 +711,7 @@ class Strumline extends FlxSpriteGroup
         }
         else
         {
+          smaterialized++;
           var snd:SongNoteData = new SongNoteData(pt, pData, pLen, "");
           snd.stack = pStack > 0 ? pStack : 1;
           snd.raidUid = pUid;
@@ -703,11 +735,16 @@ class Strumline extends FlxSpriteGroup
             raidGLNotes.addNote(snd, noteSprite);
         }
         pi++;
+        sdrained++;
       }
       // Consume exactly the drained prefix — notes past the render
       // window break stay queued for a later frame. The engine compacts
       // its own storage; there is no Haxe-side prefix to splice.
       if (pi > 0) RaidEngine.pendConsume(raidSide, pi);
+      RaidProf.count("sdn", sdrained);
+      RaidProf.count("ssk", sskipped);
+      RaidProf.count("smat", smaterialized);
+      RaidProf.end("sdrain");
       }
     }
     #end

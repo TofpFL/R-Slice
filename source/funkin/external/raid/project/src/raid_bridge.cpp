@@ -69,6 +69,25 @@ void rs_pend_consume(int side, int count) {
 
 void rs_pend_clear() { gh_engine_pend_clear(g_eng); }
 
+// Drops the expired prefix of `side`'s pend queue natively and returns a
+// pointer to 7 doubles: [judgedCount, stackSum, firstTimeMs, lastTimeMs,
+// silentCount, firstData, firstUid]. judgedCount/stackSum describe the
+// [songStart, hitWindow) band the strumline would have skipped as
+// past-due; the judge applies aggregate miss/auto-hit accounting for them.
+const double* rs_pend_expire(int side, double songStartMs, double hitWindowMs) {
+    static thread_local double st[7] = {};
+    GhPendExpire e{};
+    gh_engine_pend_expire(g_eng, side, songStartMs, hitWindowMs, &e);
+    st[0] = e.judgedCount;
+    st[1] = e.stackSum;
+    st[2] = e.firstTimeMs;
+    st[3] = e.lastTimeMs;
+    st[4] = e.silentCount;
+    st[5] = e.firstData;
+    st[6] = e.firstUid;
+    return st;
+}
+
 int rs_engine_poll(void* eng, double nowMs) { return pollImpl(eng, nowMs, 0.0, false); }
 
 int rs_engine_poll_h(void* eng, double nowMs, double horizonMs) {

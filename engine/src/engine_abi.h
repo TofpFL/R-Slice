@@ -107,6 +107,31 @@ int32_t gh_engine_pend_count(void* engine, int32_t side);
 void gh_engine_pend_consume(void* engine, int32_t side, int32_t count);
 void gh_engine_pend_clear(void* engine);
 
+// Statistics for the expired prefix dropped by gh_engine_pend_expire.
+// judged* describe records in [songStartMs, hitWindowStartMs) — the band
+// the strumline would have skipped as past-due; the host applies aggregate
+// miss/auto-hit accounting for them. silentCount records below
+// songStartMs are dropped unjudged (pre-start notes, same as sprites).
+typedef struct GhPendExpire {
+    double judgedCount;     // physical records in the judged band
+    double stackSum;        // stack-weighted sum of judged records
+    double firstTimeMs;     // timeMs of first judged record
+    double lastTimeMs;      // timeMs of last judged record
+    double silentCount;     // pre-start records dropped unjudged
+    double firstData;       // data int of first judged record
+    double firstUid;        // event id of first judged record
+} GhPendExpire;
+
+// Drops the expired prefix of `side`'s pend queue in one native pass —
+// the same set the Haxe drain would skip record-by-record
+// (timeMs < songStartMs || timeMs < hitWindowStartMs). Records are
+// time-ordered so the expired set is always a prefix. Judged-band stats
+// are written to `out` (may be NULL). Returns the judged record count.
+// No-op on null/bad handles and non-pend engines.
+int32_t gh_engine_pend_expire(void* engine, int32_t side,
+                              double songStartMs, double hitWindowStartMs,
+                              GhPendExpire* out);
+
 // Rewind for restart / practice / scrub. Returns 0 on success.
 int32_t gh_engine_seek(void* engine, double tMs);
 

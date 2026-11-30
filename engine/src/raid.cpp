@@ -3063,7 +3063,7 @@ struct Reader::Impl {
     std::vector<CPattern> cpat_;
     std::atomic<uint64_t> cpatBytes_{0};  // compiled-cache footprint
     bool useCompiled_ = [] {
-        const char* s = std::getenv("RAID_REF_OPS");
+        const char* s = ::getenv("RAID_REF_OPS");
         return !(s && s[0] == '1');
     }();
 

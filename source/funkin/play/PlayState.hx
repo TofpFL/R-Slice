@@ -3867,6 +3867,7 @@ class PlayState extends MusicBeatSubState
 
     if (raidEventBudget > 0)
     {
+      RaidProf.begin("jrev");
       raidEventBudget--;
       // Probe sprites are cached per strumline+direction: constructing a
       // NoteSprite costs ~0.3ms (graphics/animation setup), which at run
@@ -3896,7 +3897,7 @@ class PlayState extends MusicBeatSubState
         var event:NoteScriptEvent = new NoteScriptEvent(NOTE_MISS, probe,
           Constants.HEALTH_MISS_PENALTY, Highscore.tallies.combo, true);
         dispatchEvent(event);
-        if (event.eventCanceled) return;
+        if (event.eventCanceled) { RaidProf.end("jrev"); return; }
         healthChange = event.healthChange;
         playSound = event.playSound;
       }
@@ -3906,10 +3907,12 @@ class PlayState extends MusicBeatSubState
         var event:HitNoteScriptEvent = new HitNoteScriptEvent(probe, 0.0, 0,
           'perfect', false, 0);
         dispatchEvent(event);
-        if (event.eventCanceled) return;
+        if (event.eventCanceled) { RaidProf.end("jrev"); return; }
       }
+      RaidProf.end("jrev");
     }
 
+    RaidProf.begin("jrfx");
     if (isControlled)
     {
       // Miss run — identical totals to per-note applyScore('miss') calls.
@@ -3941,6 +3944,7 @@ class PlayState extends MusicBeatSubState
       }
       strumline.playConfirm(Strumline.DIRECTIONS[dir % Strumline.KEY_COUNT]);
     }
+    RaidProf.end("jrfx");
   }
 
   function applyScore(score:Float, daRating:String, healthChange:Float, isComboBreak:Bool, stack:Int = 1)

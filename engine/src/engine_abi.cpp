@@ -725,6 +725,60 @@ void gh_engine_pend_consume(void* engine, int32_t side, int32_t count) {
                             gh::raid::kCompactThreshold * 5);
 }
 
+int32_t gh_engine_pend_expire(void* engine, int32_t side,
+                              double songStartMs, double hitWindowStartMs,
+                              GhPendExpire* out) {
+    if (!engine || side < 0 || side > 1) return 0;
+    if (out) *out = GhPendExpire{};
+    auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
+    std::vector<double>& v = eng.notePend[side];
+    const size_t pos = eng.notePendPos[side];
+    const size_t n = (v.size() - pos) / 5;
+    if (n == 0) return 0;
+    const double* rec = v.data() + pos;
+    // Pend records are emitted in event order, so timeMs is non-decreasing
+    // per side and the expired set is always a prefix. The drain skips
+    // `t < songStart || t < hitWindowStart` — a union of two lower bounds,
+    // i.e. everything below max(songStart, hitWindowStart). The judged
+    // band is [songStart, hitWindowStart): nonempty only while
+    // hitWindowStart > songStart.
+    auto bound = [&](double t) {
+        size_t lo = 0, hi = n;
+        while (lo < hi) {
+            const size_t mid = (lo + hi) >> 1;
+            if (rec[mid * 5] < t) lo = mid + 1; else hi = mid;
+        }
+        return lo;
+    };
+    const size_t iSong = bound(songStartMs);
+    const size_t iHit = bound(hitWindowStartMs);
+    const size_t drop = std::max(iSong, iHit);
+    if (drop == 0) return 0;
+    const size_t judged = (iHit > iSong) ? iHit - iSong : 0;
+    if (out) {
+        out->silentCount = double(iSong);
+        if (judged > 0) {
+            out->judgedCount = double(judged);
+            out->firstTimeMs = rec[iSong * 5];
+            out->lastTimeMs = rec[(iHit - 1) * 5];
+            out->firstData = rec[iSong * 5 + 1];
+            out->firstUid = rec[iSong * 5 + 4];
+            // stackSum stays double: per-call max is ~cap*65535 < 2^53,
+            // exact for integer stacks, and Haxe consumes it as Float.
+            double sum = 0;
+            for (size_t i = iSong; i < iHit; ++i) {
+                const double s = rec[i * 5 + 3];
+                sum += s > 0 ? s : 1.0;
+            }
+            out->stackSum = sum;
+        }
+    }
+    eng.notePendPos[side] += drop * 5;
+    gh::raid::compactPrefix(v, eng.notePendScratch[side], eng.notePendPos[side],
+                            gh::raid::kCompactThreshold * 5);
+    return int32_t(judged);
+}
+
 void gh_engine_pend_clear(void* engine) {
     if (!engine) return;
     auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);

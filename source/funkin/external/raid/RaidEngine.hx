@@ -82,6 +82,18 @@ extern class RaidEngine
 	@:native("rs_pend_clear")
 	public static function pendClear():Void;
 
+	/**
+	 * Drops the expired prefix of `side`'s pend queue natively — the same
+	 * set the drain would skip record-by-record (t < songStartMs ||
+	 * t < hitWindowMs). Returns a pointer to 7 doubles:
+	 * [judgedCount, stackSum, firstTimeMs, lastTimeMs, silentCount,
+	 *  firstData, firstUid] for the judged band [songStartMs, hitWindowMs);
+	 * the judge applies aggregate miss/auto-hit accounting for it.
+	 * Valid until the next pend_expire call.
+	 */
+	@:native("rs_pend_expire")
+	public static function pendExpire(side:Int, songStartMs:Float, hitWindowMs:Float):cpp.Pointer<Float>;
+
 	/** Rewinds the stream cursor to `tMs`. Buffered events are dropped. */
 	@:native("rs_engine_seek")
 	public static function seek(engine:cpp.Pointer<cpp.Void>, tMs:Float):Int;
