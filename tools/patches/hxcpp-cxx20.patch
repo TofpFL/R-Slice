@@ -1,0 +1,31 @@
+diff --git a/include/hxcpp.h b/include/hxcpp.h
+index 17ca5391..5b6759b8 100755
+--- a/include/hxcpp.h
++++ b/include/hxcpp.h
+@@ -6,6 +6,13 @@
+ // Windows hack
+ #define NOMINMAX
+ 
++// min/max may already be defined as macros when windows headers were
++// included before this header (NOMINMAX only affects later includes).
++// Under C++20, MSVC expands empty macro arguments where C++14 tolerated
++// them, breaking calls such as std::numeric_limits<T>::max().
++#undef min
++#undef max
++
+ #ifndef HXCPP_API_LEVEL
+    #define HXCPP_API_LEVEL 0
+ #endif
+diff --git a/src/hx/libs/std/Sys.cpp b/src/hx/libs/std/Sys.cpp
+index f3af97e2..97922455 100644
+--- a/src/hx/libs/std/Sys.cpp
++++ b/src/hx/libs/std/Sys.cpp
+@@ -99,7 +99,7 @@ void _hx_std_put_env( String e, String v )
+ #ifdef HX_WINRT
+    // Do nothing
+ #elif defined(NEKO_WINDOWS)
+-   String set = e + HX_CSTRING("=") + (v != null()?v:"");
++   String set = e + HX_CSTRING("=") + (v != null()?v:String(""));
+ 
+    #ifdef HX_SMART_STRINGS
+    if (set.isUTF16Encoded())
