@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>R-Slice Engine</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+            line-height: 1.6;
+            color: #333;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+        }
+        .container {
+            max-width: 900px;
+            margin: 0 auto;
+            padding: 40px 20px;
+        }
+        .header {
+            text-align: center;
+            color: white;
+            margin-bottom: 40px;
+        }
+        .header h1 {
+            font-size: 3em;
+            margin-bottom: 10px;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+        }
+        .header p {
+            font-size: 1.2em;
+            opacity: 0.9;
+        }
+        .card {
+            background: white;
+            border-radius: 12px;
+            padding: 30px;
+            margin-bottom: 20px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.2);
+        }
+        .card h2 {
+            color: #667eea;
+            margin-bottom: 15px;
+            font-size: 1.8em;
+        }
+        .card p {
+            margin-bottom: 15px;
+        }
+        .card ul {
+            margin-left: 20px;
+            margin-bottom: 15px;
+        }
+        .card li {
+            margin-bottom: 8px;
+        }
+        .status {
+            background: #fff3cd;
+            border-left: 4px solid #ffc107;
+            padding: 15px;
+            margin-bottom: 20px;
+            border-radius: 4px;
+        }
+        .status strong {
+            color: #856404;
+        }
+        .links {
+            display: flex;
+            gap: 15px;
+            flex-wrap: wrap;
+            margin-top: 20px;
+        }
+        .links a {
+            background: #667eea;
+            color: white;
+            padding: 12px 24px;
+            text-decoration: none;
+            border-radius: 6px;
+            transition: background 0.3s;
+        }
+        .links a:hover {
+            background: #5568d3;
+        }
+        .features {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+            gap: 20px;
+            margin-top: 20px;
+        }
+        .feature {
+            background: #f8f9fa;
+            padding: 20px;
+            border-radius: 8px;
+            border-left: 4px solid #667eea;
+        }
+        .feature h3 {
+            color: #667eea;
+            margin-bottom: 10px;
+        }
+        code {
+            background: #f4f4f4;
+            padding: 2px 6px;
+            border-radius: 3px;
+            font-family: 'Courier New', monospace;
+        }
+        .footer {
+            text-align: center;
+            color: white;
+            margin-top: 40px;
+            opacity: 0.8;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>R-Slice Engine</h1>
+            <p>A Friday Night Funkin' engine with massive chart support</p>
+        </div>
+
+        <div class="status">
+            <strong>STATUS:</strong> v0.8.6 TESTER BUILD — NEEDS MAJOR ARCHITECTURE FIXES.
+            This is a pre-alpha development build for testing only. Expect crashes,
+            missing features, and breaking changes.
+        </div>
+
+        <div class="card">
+            <h2>About R-Slice</h2>
+            <p>
+                R-Slice is a Friday Night Funkin' engine — a full rhythm-game host with
+                song select, story mode, a chart editor, mod support, and Psych Engine-style
+                scripting — built on the V-Slice codebase lineage.
+            </p>
+            <p>
+                The engine's reason to exist is <strong>density</strong>. FNF charts are normally JSON files
+                that are fully materialized in memory before a song starts. R-Slice adds the
+                <code>.raid</code> binary chart format and a streaming playback path on top, for
+                <strong>massive charts</strong> — charts orders of magnitude larger than RAM, where note
+                counts reach into the trillions, with bounded memory, 120–240 FPS, lossless
+                chart data, and random access.
+            </p>
+        </div>
+
+        <div class="card">
+            <h2>Key Features</h2>
+            <div class="features">
+                <div class="feature">
+                    <h3>.raid Format</h3>
+                    <p>Versioned 128-byte header with independently addressable sections for chunked streaming playback.</p>
+                </div>
+                <div class="feature">
+                    <h3>Streaming Decoder</h3>
+                    <p>Load only what you need. Open charts instantly with bounded memory regardless of size.</p>
+                </div>
+                <div class="feature">
+                    <h3>Pattern Table</h3>
+                    <p>Reusable event sequences with pitch/lane transforms and nesting for efficient compression.</p>
+                </div>
+                <div class="feature">
+                    <h3>CLI Tools</h3>
+                    <p>raid_engine for conversion, editing, and benchmarking. raidtool for GUI operations.</p>
+                </div>
+            </div>
+        </div>
+
+        <div class="card">
+            <h2>Getting Started</h2>
+            <p><strong>Prerequisites:</strong></p>
+            <ul>
+                <li>Git, CMake ≥ 3.20, C++20 compiler (Visual Studio 2022 Build Tools on Windows)</li>
+                <li>Haxe, haxelib, and hmm</li>
+                <li>Asset pack from Releases page (assets-vslice.zip)</li>
+            </ul>
+            <p><strong>Build:</strong></p>
+            <ul>
+                <li><code>tools/build_engine.bat</code> - Build engine libraries</li>
+                <li><code>hmm install</code> - Install haxelibs</li>
+                <li><code>lime build windows -release</code> - Build the game</li>
+            </ul>
+        </div>
+
+        <div class="card">
+            <h2>Tools</h2>
+            <p><strong>raid_engine CLI:</strong></p>
+            <ul>
+                <li><code>raid_engine convert <chart> <out.raid></code> - Convert charts to .raid format</li>
+                <li><code>raid_engine info <file.raid></code> - View header and encoder stats</li>
+                <li><code>raid_engine verify <file.raid></code> - Full decode integrity check</li>
+                <li><code>raid_engine raidedit <file.raid></code> - Interactive REPL for editing .raid files</li>
+            </ul>
+            <p><strong>raidtool GUI:</strong> Wraps raid_engine with a user-friendly interface for all operations.</p>
+        </div>
+
+        <div class="card">
+            <h2>Links</h2>
+            <div class="links">
+                <a href="https://github.com/TofpFL/R-Slice">GitHub Repository</a>
+                <a href="https://github.com/TofpFL/R-Slice/releases">Releases</a>
+                <a href="https://github.com/TofpFL/R-Slice/blob/main/README.md">Full Documentation</a>
+            </div>
+        </div>
+
+        <div class="footer">
+            <p>Built with love for the FNF community</p>
+        </div>
+    </div>
+</body>
+</html>
