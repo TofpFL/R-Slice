@@ -24,7 +24,7 @@ jobs:
       - name: Stage site files
         run: |
           mkdir -p site
-          cp index.html site/
+          cp index.html tool.html raid.js site/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>R-Slice Tool — web raidtool</title>
+<style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+        font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+        background: #0b0f1a;
+        color: #d7e0f0;
+        min-height: 100vh;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 24px 20px 40px; }
+    header { display: flex; align-items: baseline; gap: 14px; margin-bottom: 6px; }
+    header h1 { font-size: 26px; letter-spacing: 1px; color: #fff; }
+    header h1 span { color: #7fd4ff; }
+    header a { color: #8fa3c8; font-size: 13px; text-decoration: none; margin-left: auto; }
+    header a:hover { color: #cfe0ff; }
+    .sub { color: #7d8db0; font-size: 13px; margin-bottom: 18px; }
+    .panel {
+        background: #121a2c; border: 1px solid #2d3c5f; border-radius: 10px;
+        padding: 14px 16px; margin-bottom: 14px;
+    }
+    .fileRow { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    button, .btn {
+        font: inherit; cursor: pointer; border-radius: 8px;
+        border: 1px solid #465a82; background: #1c2436; color: #d7e0f0;
+        padding: 8px 14px; font-size: 13px;
+    }
+    button:hover:not(:disabled), .btn:hover { border-color: #7fd4ff; }
+    button:disabled { opacity: .45; cursor: default; }
+    .fileName { color: #9fd0ff; font-size: 13px; word-break: break-all; }
+    .fileMeta { color: #6d7ea3; font-size: 12px; }
+    .argsRow { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+    .argsRow label { font-size: 12px; color: #8fa3c8; letter-spacing: .5px; }
+    input[type=text] {
+        flex: 1; min-width: 200px; background: #0a0e18; color: #e8eefb;
+        border: 1px solid #2d3c5f; border-radius: 8px; padding: 8px 10px; font: inherit; font-size: 13px;
+    }
+    input[type=text]:focus { outline: none; border-color: #4d7ec2; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+    @media (max-width: 720px) { .grid { grid-template-columns: repeat(2, 1fr); } }
+    .act {
+        text-align: center; padding: 12px 8px 10px; border-radius: 10px;
+        border: 1px solid #465a82; background: #1c2436; cursor: pointer;
+        font: inherit; color: #fff; transition: background .08s;
+    }
+    .act small { display: block; color: #8fa3c8; font-size: 11px; margin-top: 3px; }
+    .act:hover:not(:disabled) { background: #26314e; }
+    .act:disabled { opacity: .45; cursor: default; }
+    .act b { font-size: 14px; letter-spacing: .5px; }
+    .progress { height: 8px; background: #0a0e18; border-radius: 4px; overflow: hidden; margin-top: 10px; display: none; }
+    .progress > div { height: 100%; width: 0; background: linear-gradient(90deg, #3fa9f5, #7fd4ff); transition: width .2s; }
+    .progText { font-size: 12px; color: #8fa3c8; margin-top: 6px; display: none; }
+    .logWrap { position: relative; }
+    pre#log {
+        background: #080b12; border: 1px solid #2d3c5f; border-radius: 8px;
+        padding: 12px; height: 380px; overflow: auto;
+        font-family: 'Cascadia Code', Consolas, monospace; font-size: 12.5px;
+        line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+    }
+    .logBar { display: flex; gap: 8px; justify-content: flex-end; margin-bottom: 6px; }
+    .hint { color: #5d6d92; font-size: 12px; margin-top: 8px; }
+    .drag { outline: 2px dashed #4d7ec2; outline-offset: -6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+    <header>
+        <h1>R-SLICE <span>TOOL</span></h1>
+        <a href="./">&larr; back to R-Slice Engine</a>
+    </header>
+    <div class="sub">
+        Browser port of raidtool.exe + raid_engine.exe — reads .RAID charts entirely
+        client-side. Nothing is uploaded.
+    </div>
+
+    <div class="panel" id="dropZone">
+        <div class="fileRow">
+            <label class="btn" style="display:inline-block">CHOOSE .RAID FILE
+                <input type="file" id="fileInput" accept=".raid,.RAID" hidden>
+            </label>
+            <span class="fileName" id="fileName">no file loaded</span>
+            <span class="fileMeta" id="fileMeta"></span>
+        </div>
+        <div class="argsRow">
+            <label>EXTRA ARGS</label>
+            <input type="text" id="argsInput" placeholder="window: startMs endMs · patterns: optional startMs endMs">
+        </div>
+        <div class="hint">Drop a .raid file anywhere on this panel, or use CHOOSE. Commands run in this tab — large charts may take a while.</div>
+    </div>
+
+    <div class="grid" id="actions">
+        <button class="act" data-cmd="info"    style="border-color:#46637f"><b>INFO</b><small>header stats</small></button>
+        <button class="act" data-cmd="verify"  style="border-color:#4d7ec2"><b>VERIFY</b><small>decode check</small></button>
+        <button class="act" data-cmd="meta"    style="border-color:#6d4d9e"><b>META</b><small>dump metadata</small></button>
+        <button class="act" data-cmd="stacksums" style="border-color:#3f8f6d"><b>STACKSUMS</b><small>per-side note totals</small></button>
+        <button class="act" data-cmd="window"  style="border-color:#3fae7c"><b>WINDOW</b><small>extract range</small></button>
+        <button class="act" data-cmd="patterns" style="border-color:#b07f3f"><b>PATTERNS</b><small>op-stream log</small></button>
+        <button class="act" data-cmd="streamtest" style="border-color:#c25c8f"><b>STREAMTEST</b><small>decode stream</small></button>
+        <button class="act" data-cmd="bench"   style="border-color:#7a5fc2"><b>BENCH</b><small>decode throughput</small></button>
+    </div>
+
+    <div class="progress" id="progress"><div id="progressBar"></div></div>
+    <div class="progText" id="progText"></div>
+
+    <div class="panel logWrap" style="margin-top:14px">
+        <div class="logBar">
+            <button id="clearLog">CLEAR</button>
+            <button id="saveLog">SAVE LOG</button>
+        </div>
+        <pre id="log">R-Slice web tool ready.
+Pick a .raid file, then press an action. STREAMTEST reports the actual
+total notes fed through the simulated 60 Hz stream (events, stack-weighted
+notes, and per-side player/opponent totals).</pre>
+    </div>
+</div>
+
+<script type="module">
+import { RaidFile, cmdInfo, cmdVerify, cmdWindow, cmdMeta, cmdPatterns,
+         cmdStacksums, cmdStreamtest, cmdBench } from './raid.js';
+
+const $ = id => document.getElementById(id);
+const logEl = $('log');
+let file = null;          // RaidFile
+let busy = false;
+
+function log(s) {
+    logEl.textContent += (logEl.textContent.endsWith('\n') || !logEl.textContent ? '' : '\n') + s + '\n';
+    logEl.scrollTop = logEl.scrollHeight;
+}
+function setBusy(b) {
+    busy = b;
+    document.querySelectorAll('#actions button').forEach(x => x.disabled = b || !file);
+}
+function fmtBytes(n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1048576).toFixed(1) + ' MB';
+}
+
+async function loadFile(f) {
+    log('[tool] loading ' + f.name + ' (' + fmtBytes(f.size) + ')');
+    const buf = new Uint8Array(await f.arrayBuffer());
+    file = new RaidFile(f.name, buf);
+    await file.open(); // validate header now so bad files fail fast
+    const i = file.info;
+    $('fileName').textContent = f.name;
+    $('fileMeta').textContent =
+        ' · v' + i.version + ' · ' + fmtBytes(buf.length) +
+        ' · ' + Number(i.logicalEvents).toLocaleString() + ' events · ' +
+        i.chunkCount + ' chunks · ' + i.patternCount + ' patterns';
+    log('[tool] opened: version ' + i.version + ', ' +
+        Number(i.logicalEvents).toLocaleString() + ' logical events in ' +
+        i.chunkCount + ' chunks');
+    setBusy(false);
+}
+
+$('fileInput').addEventListener('change', e => {
+    if (e.target.files[0]) loadFile(e.target.files[0]).catch(err => {
+        log('[tool] ERROR: ' + (err && err.message || err)); file = null; setBusy(false);
+    });
+    e.target.value = '';
+});
+
+const dz = $('dropZone');
+['dragover', 'dragenter'].forEach(ev => dz.addEventListener(ev, e => {
+    e.preventDefault(); dz.classList.add('drag');
+}));
+['dragleave', 'drop'].forEach(ev => dz.addEventListener(ev, e => {
+    e.preventDefault(); dz.classList.remove('drag');
+}));
+dz.addEventListener('drop', e => {
+    const f = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) loadFile(f).catch(err => {
+        log('[tool] ERROR: ' + (err && err.message || err)); file = null; setBusy(false);
+    });
+});
+
+function parseArgs() {
+    const t = $('argsInput').value.trim();
+    if (!t) return [];
+    return t.split(/\s+/).map(Number);
+}
+
+const CMDS = {
+    info:       () => cmdInfo(file),
+    verify:     () => cmdVerify(file),
+    meta:       () => cmdMeta(file),
+    stacksums:  () => cmdStacksums(file),
+    window:     () => { const a = parseArgs(); return cmdWindow(file, a[0] || 0, a[1] || file.durationUs() / 1000); },
+    patterns:   () => { const a = parseArgs(); return cmdPatterns(file, a[0], a[1]); },
+    streamtest: (prog) => cmdStreamtest(file, prog),
+    bench:      () => cmdBench(file),
+};
+
+document.querySelectorAll('#actions button').forEach(btn => {
+    btn.addEventListener('click', async () => {
+        if (busy || !file) return;
+        const cmd = btn.dataset.cmd;
+        setBusy(true);
+        const prog = $('progress'), bar = $('progressBar'), ptxt = $('progText');
+        if (cmd === 'streamtest') { prog.style.display = 'block'; ptxt.style.display = 'block'; }
+        log('');
+        log('[tool] ' + cmd.toUpperCase() + ' ' + $('fileName').textContent);
+        const t0 = performance.now();
+        try {
+            const out = await CMDS[cmd](cmd === 'streamtest' ? (frac, st) => {
+                bar.style.width = (frac * 100).toFixed(1) + '%';
+                ptxt.textContent = 'song ' + (frac * 100).toFixed(0) + '% — ' +
+                    st.events.toLocaleString() + ' events, ' +
+                    st.notes.toLocaleString() + ' notes';
+            } : undefined);
+            for (const line of out) log(line);
+            log('[tool] done in ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s');
+        } catch (e) {
+            log('[tool] ERROR: ' + (e && e.stack || e));
+        }
+        prog.style.display = 'none'; ptxt.style.display = 'none'; bar.style.width = '0';
+        setBusy(false);
+    });
+});
+
+$('clearLog').addEventListener('click', () => { logEl.textContent = ''; });
+$('saveLog').addEventListener('click', () => {
+    const blob = new Blob([logEl.textContent], { type: 'text/plain' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'raidtool_log_' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.txt';
+    a.click();
+    URL.revokeObjectURL(a.href);
+});
+
+setBusy(false);
+</script>
+</body>
+</html>
