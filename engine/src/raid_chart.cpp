@@ -282,7 +282,7 @@ void ChartStream::close() {
     // in flight races them against member destruction.
     for (auto& f : prefetchFuts_) f.wait();
     prefetchFuts_.clear();
-    prefetchCoveredUs_ = INT64_MIN;
+
     reader_.close();
     chart_ = Chart{};
 }
@@ -301,52 +301,67 @@ bool ChartStream::pump(int64_t startUs, int64_t endUs, std::vector<Event>& out,
 void ChartStream::prefetch(int64_t startUs, int64_t endUs) {
     if (!reader_.isOpen() || endUs <= startUs) return;
     const Info& info = reader_.info();
-    // Only enqueue chunks past the coverage high-water mark: prefetch
-    // windows overlap, and re-requesting an already-warm or in-flight
-    // chunk spends a whole decode for nothing. A chunk straddling the
-    // mark may be requested twice at most.
-    const int64_t freshLo = prefetchCoveredUs_ == INT64_MIN ? startUs
-                                                           : std::max(startUs, prefetchCoveredUs_);
-    prefetchCoveredUs_ = std::max(prefetchCoveredUs_, endUs);
-    // Chunks overlapping [freshLo, endUs): first chunk with lastTimeUs >=
-    // freshLo, through the last with firstTimeUs < endUs.
-    size_t first = 0, last = size_t(info.chunkCount);
-    // binary search on lastTimeUs via chunkAtOrBefore-style probing; the
-    // reader does not expose per-chunk times for iteration, so walk the
-    // index through chunkTimeRange (chunkCount is small enough that a
-    // linear scan from the lower bound is fine — it is O(chunks in window)).
-    // lower bound: first chunk whose lastTimeUs >= freshLo
-    {
-        size_t lo = 0, hi = size_t(info.chunkCount);
-        while (lo < hi) {
-            size_t mid = (lo + hi) / 2;
-            int64_t f, l;
-            if (!reader_.chunkTimeRange(mid, f, l)) return;
-            if (l >= freshLo) hi = mid; else lo = mid + 1;
+
+    // Enqueue decode-warm tasks for every chunk overlapping [loUs, hiUs).
+    // warmChunk's cacheFind makes resident chunks nearly free (hash lookup
+    // + LRU stamp refresh — which also protects the frontier from
+    // eviction), so re-requesting an already-covered window is cheap; the
+    // only cost is the index walk and future submissions below.
+    auto enqueue = [&](int64_t loUs, int64_t hiUs) {
+        if (hiUs <= loUs || prefetchFuts_.size() >= 256) return;
+        // Chunks overlapping [loUs, hiUs): first chunk with lastTimeUs >=
+        // loUs, through the last with firstTimeUs < hiUs.
+        size_t first = 0, last = size_t(info.chunkCount);
+        // lower bound: first chunk whose lastTimeUs >= loUs
+        {
+            size_t lo = 0, hi = size_t(info.chunkCount);
+            while (lo < hi) {
+                size_t mid = (lo + hi) / 2;
+                int64_t f, l;
+                if (!reader_.chunkTimeRange(mid, f, l)) return;
+                if (l >= loUs) hi = mid; else lo = mid + 1;
+            }
+            first = lo;
         }
-        first = lo;
+        for (size_t i = first; i < size_t(info.chunkCount); ++i) {
+            int64_t f, l;
+            if (!reader_.chunkTimeRange(i, f, l)) return;
+            if (f >= hiUs) { last = i; break; }
+            last = i + 1;
+        }
+        // Batch chunks per worker task: one std::async per chunk meant a
+        // thread spawn (~0.1 ms) for every chunk in the window — hundreds
+        // of spawns landed inside a single advance() and were the
+        // dominant frame spike at high density. ~16 chunks/task keeps
+        // all workers busy while cutting thread creation by an order of
+        // magnitude.
+        constexpr size_t kPrefetchBatch = 16;
+        for (size_t b = first; b < last; b += kPrefetchBatch)
+            prefetchFuts_.push_back(
+                reader_.warmChunksAsync(b, std::min(last, b + kPrefetchBatch)));
+    };
+
+    // Tail: chunks past the coverage high-water have never been
+    // requested — enqueue them once.
+    const int64_t tailLo = prefetchCoveredUs_ == INT64_MIN ? startUs
+                        : std::max(startUs, prefetchCoveredUs_);
+    prefetchCoveredUs_ = std::max(prefetchCoveredUs_, endUs);
+    enqueue(tailLo, endUs);
+
+    // Refill: re-warm the near-frontier window on a throttle. The coverage
+    // mark only guarantees chunks were REQUESTED once — the LRU evicts by
+    // insertion order, so during fedUs stalls or decode bursts the
+    // frontier chunks die before the pump reads them. Re-requesting
+    // [startUs, startUs+kRefillSpanUs) lets warmChunk re-decode exactly
+    // the evicted ones and refresh the survivors' stamps. Without this
+    // the high-water mark runs permanently ahead of what the cache can
+    // hold and every near-frontier read misses — the hits≈0 cascade.
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastRefillScan_ >= std::chrono::milliseconds(300)) {
+        lastRefillScan_ = now;
+        enqueue(startUs,
+                std::min({endUs, startUs + kRefillSpanUs, tailLo}));
     }
-    for (size_t i = first; i < size_t(info.chunkCount); ++i) {
-        int64_t f, l;
-        if (!reader_.chunkTimeRange(i, f, l)) return;
-        if (f >= endUs) { last = i; break; }
-        last = i + 1;
-    }
-    // Batch chunks per worker task: one std::async per chunk meant a
-    // thread spawn (~0.1 ms) for every chunk in the window — hundreds of
-    // spawns landed inside a single advance() and were the dominant
-    // frame spike at high density. ~16 chunks/task keeps all workers
-    // busy while cutting thread creation by an order of magnitude.
-    constexpr size_t kPrefetchBatch = 16;
-    // Backpressure: if workers are already this far behind, stop queueing —
-    // the bounded lead keeps the steady-state outstanding set far smaller;
-    // this only trips during decode stalls (e.g. contended cores), where
-    // queueing more would just waste memory and decode work that the LRU
-    // would evict anyway.
-    if (prefetchFuts_.size() >= 256) return;
-    for (size_t b = first; b < last; b += kPrefetchBatch)
-        prefetchFuts_.push_back(
-            reader_.warmChunksAsync(b, std::min(last, b + kPrefetchBatch)));
 }
 
 void ChartStream::harvestPrefetch() {
@@ -459,17 +474,21 @@ bool PlaybackFeed::advance(double songMs, Session& session, int keys,
             const double evPerSec =
                 double(fedEvents_ - lastPrefFedEvents_) * 1e6 /
                 double(fedUs_ - lastPrefFedUs_);
-            const double fitSec = double(cap / 2) / std::max(1.0, evPerSec);
+            // cap/4, not cap/2: chunks can be inserted twice (doomed
+            // prefetch + pump-miss re-decode), halving the effective
+            // song-time window; cap/2 sits exactly on the eviction
+            // boundary and produces a hits≈0 miss cascade. Same bound
+            // as AbiEngine's pump.
+            const double fitSec = double(cap / 4) / std::max(1.0, evPerSec);
             prefetchMs = std::min(kPrefetchMs, std::max(250.0, fitSec * 1000.0));
         }
-        // Anchor at 0: on the first call (and after resetPrefetch) this
-        // warms the whole startup window on workers instead of leaving
-        // the first ~4 s of chart for the pump to decode synchronously.
-        // Later calls are unaffected — prefetchCoveredUs_ collapses the
-        // request range to only the new tail.
+        // Anchor at fedUs_ (not 0): the whole [fedUs_, fedUs_+lead] window
+        // is re-requested each call — warmChunk's cacheFind dedups hits,
+        // and chunks evicted during stalls get re-warmed. On the first
+        // call fedUs_ is ~0 so the startup window still warms on workers.
         const int64_t targetUs = std::max<int64_t>(fedUs_, 0) +
                                  int64_t(prefetchMs * 1000.0);
-        stream_->prefetch(int64_t(0), targetUs);
+        stream_->prefetch(std::max<int64_t>(fedUs_, 0), targetUs);
         lastPrefFedEvents_ = fedEvents_;
         lastPrefFedUs_ = fedUs_;
         prefetchUs_ = endUs + int64_t(prefetchMs * 500.0);

@@ -88,6 +88,7 @@ struct AbiEngine {
     // to leave the prefetch horizon beyond what the LRU can hold.
     uint64_t lastPrefFedEvents = 0;
     int64_t lastPrefFedUs = 0;
+    double lastPrefLeadMs = kPrefetchMs;
     bool prefetchEnabled = true;
     // Stack-weighted counterpart of fedEvents: each Event carries `stack`
     // merged notes, so the logical note count is sum(stack), not the
@@ -309,16 +310,26 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
             const double evPerSec =
                 double(eng.fedEvents - eng.lastPrefFedEvents) * 1e6 /
                 double(eng.fedUs - eng.lastPrefFedUs);
-            const double fitSec = double(cap / 2) / std::max(1.0, evPerSec);
+            // cap/4, not cap/2: every chunk can be inserted twice (once
+            // by a doomed prefetch, once by the pump miss that follows
+            // its eviction), so the effective window in song-time is
+            // cap/(2*rate). A lead at cap/2 sits exactly on the eviction
+            // boundary -> frontier chunks die just before the pump reads
+            // them -> hits≈0 miss cascade. cap/4 keeps ~2x margin.
+            const double fitSec = double(cap / 4) / std::max(1.0, evPerSec);
             // Floor 250ms: below that workers cannot stay ahead of even a
             // modest decode burst; the LRU still bounds the real window.
             leadMs = std::min(kPrefetchMs, std::max(250.0, fitSec * 1000.0));
         }
         const int64_t targetUs = std::max<int64_t>(eng.fedUs, 0) +
                                  int64_t(leadMs * 1000.0);
-        eng.stream->prefetch(int64_t(0), targetUs);
+        // Anchor at fedUs (not 0): prefetch re-requests the whole
+        // [fedUs, fedUs+lead] window each call so chunks evicted during
+        // stalls get re-warmed; chunks behind fedUs are already consumed.
+        eng.stream->prefetch(std::max<int64_t>(eng.fedUs, 0), targetUs);
         eng.lastPrefFedEvents = eng.fedEvents;
         eng.lastPrefFedUs = eng.fedUs;
+        eng.lastPrefLeadMs = leadMs;
         eng.prefetchUs = endUs + int64_t(leadMs * 500.0);
     }
     return true;
@@ -563,7 +574,15 @@ void gh_engine_prefetch(void* engine, double tMs, double horizonMs) {
     if (!engine) return;
     auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
     if (!eng.stream) return;  // JSON engine has no decode cache
-    eng.stream->prefetch(static_cast<int64_t>(tMs * 1000.0),
+    // Anchor at fedUs when it is ahead of the playhead: chunks between
+    // nowMs and fedUs are already consumed into evsBuf/pending, so
+    // re-warming them is wasted decode work. The refill scan inside
+    // prefetch() covers [fedUs, fedUs+6s) — the window the pump actually
+    // reads next.
+    const int64_t playheadUs = static_cast<int64_t>(tMs * 1000.0);
+    const int64_t startUs = eng.fedUs > 0 ? std::max(playheadUs, eng.fedUs)
+                                          : playheadUs;
+    eng.stream->prefetch(startUs,
                          static_cast<int64_t>((tMs + horizonMs) * 1000.0));
 }
 
@@ -585,7 +604,7 @@ int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
         " fed=%lld pend=%zu buf=%zu pos=%zu pump=%.2fms conv=%.2fms"
         " rd=%.1fms em=%.1fms st=%.1fms"
         " leaf=%llu fbA=%llu fbU=%llu fbD=%llu lskip=%llu"
-        " fedstk=%llu bufcap=%zu pcap=%zu cpat=%llu dec=%d pf=%zu",
+        " fedstk=%llu bufcap=%zu pcap=%zu cpat=%llu dec=%d pf=%zu lead=%.0fms",
         (unsigned long long)hits, (unsigned long long)misses,
         (unsigned long long)decodes, (unsigned long long)bytes,
         (unsigned long long)rd.cachedEvents(),
@@ -601,7 +620,8 @@ int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
         (unsigned long long)eng.fedStack,
         eng.evsBuf.capacity(), eng.pending.capacity(),
         (unsigned long long)rd.compiledCacheBytes(),
-        rd.decodeSlotsInUse(), eng.stream->prefetchDepth());
+        rd.decodeSlotsInUse(), eng.stream->prefetchDepth(),
+        eng.lastPrefLeadMs);
     return n < 0 || size_t(n) >= len ? -1 : 0;
 }
 

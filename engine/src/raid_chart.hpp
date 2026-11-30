@@ -90,11 +90,16 @@ private:
     // Outstanding prefetch decodes (cache-warm futures; results land in
     // the reader's LRU — no per-chunk buffers are kept).
     std::vector<std::future<bool>> prefetchFuts_;
-    // High-water mark of prefetch coverage: windows overlap by design, so
-    // only chunks past this time are enqueued — otherwise every chunk in
-    // the overlap is decoded twice (once per window), halving worker
-    // throughput exactly when density is highest.
+    // High-water mark of prefetch coverage: chunks past this time have
+    // been requested at least once (tail requests only fire beyond it).
+    // The refill scan re-warms [startUs, startUs+kRefillSpanUs) on a
+    // throttle because coverage != residency — the LRU evicts.
     int64_t prefetchCoveredUs_ = INT64_MIN;
+    std::chrono::steady_clock::time_point lastRefillScan_{};
+    // Refill horizon: comfortably covers the pump's bounded lead (the
+    // rate-clamped fitSec tops out well under this) plus playhead->fedUs
+    // skew, without re-scanning the whole far-future window every call.
+    static constexpr int64_t kRefillSpanUs = 6000000;
 };
 
 // PlaybackFeed is the playback coordinator: it owns the feed cursors,
