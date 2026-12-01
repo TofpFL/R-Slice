@@ -207,12 +207,45 @@ now expresses the actual data. Architecture remains justified.
    and +67 uid jumps must be proven to carry no hidden per-note semantics
    (scripts see representative values only; uid feeds sprite identity /
    GL kill-tracking — decoder must reproduce both exactly).
-3. **Budgeted live-window expansion** — confirm controlled-side may-hit
-   window expansion holds frame pacing without delivery-debt accumulation.
-4. **NEW (user requirement): memory + decode-cost benchmark** — measure
-   descriptor queues vs literal pend at equal logical-note debt:
-   bytes/record, worst-case per-element decode cost, expire/judge path
-   cost. `enc/n≈0.49` is a slot estimate, not a measured footprint.
+3. **Budgeted live-window expansion** — *effectively resolved*: decode
+   benchmark shows ~5 ns/note expansion (200M notes/s, ~40× headroom over
+   emit rate). Remaining work is plumbing (incremental expansion budget
+   inside the judge's existing scanCursor machinery), not feasibility.
+   Confirm during implementation, not a pre-implementation blocker.
+4. ~~Memory/decode benchmark~~ **RESOLVED** — `desc_bench.cpp` results
+   below.
+
+### Memory & decode-cost benchmark (`desc_bench.cpp`, E404C full song)
+
+Simulated conservative layout (all-f64 fields): span hdr 12B + ~24B/group
++ 16B/stack-exception + 12B/uid-segment.
+
+| Metric | Literal | Descriptor |
+|---|---|---|
+| Coverage | — | 99.9% of records |
+| Bytes/note | 40.0 | **2.21** |
+| Total (86.6M notes/side) | 3306 MB | **182.7 MB (18.1×)** |
+| decodeExpand (worst case → 5-dbl records) | — | **~5.0 ns/note ≈ 200M notes/s** |
+| decodeAggregate (no expansion, per-group judge run) | — | ~48 ns/group ≈ 1.1 ns/note |
+
+Implications:
+
+- **Memory**: pend cap in *elements* now bounds ~18× more logical notes —
+  the `pendLogicalCap` budget becomes the real constraint, exactly the
+  Q4 two-budget split.
+- **Worst-case expansion is cheap**: even expanding EVERY covered note
+  costs ~5 ns/note — at 5.35M notes/s that's ~27 ms/s CPU, ~40× headroom
+  vs the emit path that caused the original problem. The ±160 ms
+  live-window expansion (blocker #3) is bounded to ~8.5 ms worst-case
+  one-time, trivially incremental per frame. **Blocker #3 effectively
+  resolved by this number** — expansion is not the risk; per-note
+  *queue/judge* bookkeeping was, and descriptors remove it.
+- **Aggregate path is ~free**: 21M groups/s — expired/auto judging adds
+  negligible CPU vs today's per-record expire scan.
+- Caveat: `decodeExpand` sim models CONST/ARITH fills; EXC-mode per-note
+  exception lookups add a branch (~+1–2 ns/note est.) — still ≥20×
+  headroom. Wire format should use typed fields (u32/u16) for another
+  ~2× memory win over this all-f64 estimate.
 
 **Non-blockers (resolved):** judge aggregate path exists and is
 production-proven (Q1); stack is pure multiplicity (Q2); cap units get an
