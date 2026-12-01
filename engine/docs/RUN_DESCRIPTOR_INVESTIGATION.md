@@ -194,84 +194,71 @@ zero correctness-gate failures — **never** avg-FPS or ev/s alone.
 
 ## Go / No-Go
 
-### **CONDITIONAL GO**
+### **CONDITIONAL GO** (blocker #1 resolved; three remain)
 
-The architecture is justified — dense sections are *more* compressible than
-estimated (uid-perfect, stack ~95% constant), and Phase B proved aggregate
-judging is correct. But the v1 grammar's arithmetic-only precondition
-measures **0% coverage** on the section that matters, so implementation
-cannot start against the current spec.
+v2 probe: **100% dense coverage, ~10× element compression** — the grammar
+now expresses the actual data. Architecture remains justified.
 
-**Blockers to resolve before GO:**
+**Remaining blockers:**
 
-1. **Stack-representation extension** — add `STACK_CONST`/`STACK_EXC`
-   modes (above). Re-run `coverage_probe` with relaxed rules; require
-   ≥80% on dense windows before proceeding.
-2. **Variant-stack semantics audit** — determine what the ~4.5% variant
-   stacks encode (per-voice weight? note type?). If they affect scoring
-   beyond multiplicity, the exception list must preserve per-position
-   values exactly (it does — literal stack per exception) and script
-   probes must see the same aggregate approximation as today.
-3. **Judge expansion budget** — confirm the controlled-side may-hit window
-   (±160 ms ≈ up to ~1.7M notes at peak density) can be expanded
-   incrementally within frame budget, or document that descriptor-native
-   judging applies to auto sides + expired/miss paths only, with literal
-   expansion retained for the live controlled window.
+1. ~~Stack-representation extension~~ **RESOLVED** — CONST/ARITH/EXC +
+   uid piecewise-segments measured at 100%/99.9% coverage.
+2. **Variant-stack + uid-jump semantics audit** — the ~2% exception stacks
+   and +67 uid jumps must be proven to carry no hidden per-note semantics
+   (scripts see representative values only; uid feeds sprite identity /
+   GL kill-tracking — decoder must reproduce both exactly).
+3. **Budgeted live-window expansion** — confirm controlled-side may-hit
+   window expansion holds frame pacing without delivery-debt accumulation.
+4. **NEW (user requirement): memory + decode-cost benchmark** — measure
+   descriptor queues vs literal pend at equal logical-note debt:
+   bytes/record, worst-case per-element decode cost, expire/judge path
+   cost. `enc/n≈0.49` is a slot estimate, not a measured footprint.
 
 **Non-blockers (resolved):** judge aggregate path exists and is
 production-proven (Q1); stack is pure multiplicity (Q2); cap units get an
 explicit two-budget convention (Q4); GL path is a separate deferred
 workstream (Q5).
 
-### Coverage probe results — STRICT arithmetic rules
+### Coverage probe results — v2 grammar (CONST/ARITH/EXC stack + uid segments)
 
-Probe: `engine/tests/coverage_probe.cpp` (streams the real pend flow via
-`gh_engine_poll_notes`/`pend_data`/`pend_consume`, per side, 10 s buckets;
-BLOCK = same-timestamp span, all (data,len) groups arithmetic in stack+uid;
-RUN = ≥4 consecutive, constant dt, uniform data/len, arithmetic stack+uid).
+Probe v2 (`coverage_probe.cpp`): stack modes {CONST, ARITH, CONST+≤1/8
+sparse exceptions}; uid modeled as **piecewise-arithmetic segments**
+(greedy, ≤8 segments/group — dense groups show ~1 index jump per ~44
+records from interleaved non-playable events).
 
-E404C full-song run (86.7M records/side):
+E404C full song, per side (86.7M records each):
 
-| Section | block% | run% | union% | literal% |
+| Section | blk% | uni% | lit% | enc slots/note |
 |---|---|---|---|---|
-| Sparse (t≈30–150 s) | 0–99% (varies by phrase) | 0–16% | 4–99% | remainder |
-| **Dense (t≈160–200 s, ~86M records)** | **0.0%** | **0.0%** | **0.0%** | **100.0%** |
+| Sparse (t≈30–150 s) | 4–99% | 4–99% | remainder | ~10–16 (small groups) |
+| **Dense (t≈160–200 s)** | **100.0%** | **100.0%** | **0.0%** | **0.477** |
+| **TOTAL** | 99.9% | **99.9%** | 0.1% | **0.491 vs literal 5.0 → ~10×** |
 
-Strict arithmetic coverage in the dense window = **0% — the ≥80% gate FAILS
-for the v1 grammar as specified.** Both `failStk` and `failUid` ≈ total:
-every group contains at least one non-arithmetic element.
+**Blocker #1 CLEARED.** Dense coverage = 100% (gate was 80%); encoded
+elements per note ≈ 0.49 vs 5.0 literal — a ~10× pend-memory and
+emit-work reduction even before descriptor-level batching across
+timestamps. `exc/n = 0.295` — exceptions+uid-segments stay sparse.
 
-### Why it fails — the actual dense-block structure (`dump_dense.cpp` @ t=169 s)
+### Why v1 failed — the actual dense-block structure (`dump_groups.cpp` @ t=169 s)
 
 ```
-t=169000.0000 d=4 len=0 st=65535 uid=4824975 … uid=4824995   (21×)
-t=169000.0000 d=4 len=0 st=57762  uid=4824996               (1× exception)
-t=169000.0000 d=5 len=0 st=65535 uid=4824997 … uid=4825017   (21×)
-t=169000.0000 d=5 len=0 st=40465  uid=4825018               (1× exception)
-t=169000.0000 d=6 len=0 st=65535 uid=4825019 …               (22× …)
+4 groups/timestamp (lanes 4–7), 44 records each:
+  uid deltas: 1×42, then 67×1   — two arithmetic runs, one index jump
+  stack:      65535×43, variant×1 — const + one exception
 ```
 
-Per (timestamp × lane) the emitted stream is **~22 records: uid strictly
-+1 consecutive, stack = 65535 for ~95%, with ONE variant stack at a
-regular position (~every 22nd record)**. The variant breaks the arithmetic
-stack check → the entire group falls back to literal. UID arithmetic is
-perfect; only the stack series is non-arithmetic, and only at ~4.5% of
-positions.
+Per (timestamp × lane): ~44 records, uid piecewise-arithmetic with a
+single +67 jump (skipped global indices = other-side/non-playable
+events), stack constant with ~1 variant. v1's single-arithmetic-fit
+requirement rejected every group; v2's segment/exception models cover
+all of it.
 
-### Revised eligibility rules (required grammar extension)
+### ABI grammar implications (revised)
 
-BLOCK gains a **stack representation** field with three modes:
-- `STACK_CONST` — all records stack = S (covers ~95% of dense records).
-- `STACK_ARITH` — arithmetic series (today's rule; covers stream/jack runs).
-- `STACK_EXC` — const/arithmetic base + sparse exception list
-  `[(indexDelta, stack), …]` — covers the observed ~1-in-22 pattern at
-  ~1 entry per 22 records (still ~20× element compression).
-
-With `STACK_EXC`, projected dense coverage ≈ **~100%** (uid arithmetic is
-exact; exceptions are sparse and regular). This must be re-verified by
-re-running the probe with the relaxed rule before implementation — the
-variant positions/stacks may encode per-voice data that needs the same
-representative-treatment audit as Q1 script fields.
-
-Sparse sections already show 40–99% coverage under strict rules — the
-extension only helps; literals remain the fallback.
+- Per (data,lengthMs) group inside a BLOCK: `stackMode ∈
+  {CONST, ARITH, EXC}`, `uidSegs[]` piecewise-arithmetic breakpoints,
+  stack exception list `(indexDelta, stack)`.
+- Decoder expansion must reproduce uid jumps EXACTLY (they encode real
+  global event indices consumed by sprite identity / GL kill-tracking).
+- `enc/n ≈ 0.49` is slots/double-count estimate — actual ABI should use
+  compact typed fields (u32/u16) for another ~2× on wire/memory.

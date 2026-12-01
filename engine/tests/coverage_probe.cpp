@@ -1,15 +1,16 @@
-// Phase-0 coverage probe for the run-descriptor pend ABI (temporary,
+// Phase-0 coverage probe v2 for the run-descriptor pend ABI (temporary,
 // non-invasive — uses only the public gh_engine_* ABI, no engine changes).
 // Streams the emitted per-side pend record flow exactly as Strumline
 // would consume it, and classifies every record:
 //   BLOCK-eligible : same-timestamp span whose (data,lengthMs) groups all
-//                    have arithmetic stack & uid progressions
+//                    satisfy: uid arithmetic AND stack in {CONST, ARITH,
+//                    CONST+exceptions(sparse)}
 //   RUN-eligible   : >=4 consecutive records with constant dt, uniform
-//                    (data,lengthMs), arithmetic stack & uid
+//                    (data,lengthMs), arithmetic stack & uid (unchanged)
 //   literal        : everything else
-// Reports eligible/ineligible logical-note counts per side per 10 s
-// section and per failure reason. Gate: >=80% union coverage in dense
-// sections or the ABI is not justified.
+// Reports eligible/ineligible counts per side per 10 s section, stack-mode
+// breakdown, exception density, and an encoded-elements-per-note estimate
+// (descriptor fields + exception entries vs 5 doubles/note literal).
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,36 +21,101 @@
 
 namespace {
 
+// Stack modes for a (data,lengthMs) group series.
+enum StackMode { SM_LITERAL = 0, SM_CONST = 1, SM_ARITH = 2, SM_EXC = 3 };
+
 struct Group {
-    // key: (data,lengthMs) packed; values checked for arithmetic progressions
-    double stack0 = 0, uid0 = 0;
-    double stackStep = 0, uidStep = 0;
-    bool stackArith = true, uidArith = true;
-    int count = 0;
-    double lastStack = 0, lastUid = 0;
+    std::vector<double> st;    // stack series (integral values)
+    std::vector<double> uid;   // uid series
+    int count() const { return int(st.size()); }
 };
 
 struct SideStats {
-    // per-10s-section accumulators (206s -> 21 buckets, cap at 64)
     static const int SECT = 64;
     double total[SECT] = {};
     double blockOk[SECT] = {};
     double runOk[SECT] = {};
     double unionOk[SECT] = {};
-    double failStack[SECT] = {};   // notes failing arithmetic stack
-    double failUid[SECT] = {};     // notes failing arithmetic uid
-    double failShape[SECT] = {};   // non-uniform data/length or dt
-    double failSingle[SECT] = {};  // isolated timestamps / short runs
+    double excEntries[SECT] = {};   // exception slots emitted for covered groups
+    double descFields[SECT] = {};   // descriptor header slots for covered groups
+    double modeConst[SECT] = {}, modeArith[SECT] = {}, modeExc[SECT] = {};
+    double failUid[SECT] = {};      // notes in groups failing uid arithmetic
+    double failStack[SECT] = {};    // notes in groups with no stack mode
+    double failShape[SECT] = {};    // span-level failures (non-uniform etc.)
     int sectOf(double t) const { int s = int(t / 10000.0); return s < SECT ? s : SECT - 1; }
 };
 
+// Classify a group's stack series. Returns mode; *exc = deviation count for
+// SM_EXC (exceptions beyond the dominant const base).
+StackMode classifyStack(const Group& g, int* exc)
+{
+    int n = g.count();
+    *exc = 0;
+    if (n == 0) return SM_LITERAL;
+    // CONST / dominant-value pass
+    std::unordered_map<long long, int> freq;
+    freq.reserve(16);
+    long long bestKey = 0; int bestN = 0;
+    for (double v : g.st)
+    {
+        long long k = (long long)v;
+        int c = ++freq[k];
+        if (c > bestN) { bestN = c; bestKey = k; }
+    }
+    int dev = n - bestN;
+    // ARITH pass: st[i] = st0 + i*step (step from first two distinct? use
+    // first->second element; verify all). Only meaningful if not already const.
+    bool arith = n >= 2;
+    double step = 0;
+    if (arith)
+    {
+        step = g.st[1] - g.st[0];
+        for (int i = 2; i < n; ++i)
+            if (std::fabs(g.st[i] - (g.st[0] + i * step)) > 1e-6) { arith = false; break; }
+    }
+    if (bestN == n) return SM_CONST;
+    if (arith) return SM_ARITH;
+    // EXC: dominant const base + sparse deviations. Threshold: exceptions
+    // must cost less than literal — allow up to 1/8 of records, min 4.
+    if (dev <= std::max(4, n / 8)) { *exc = dev; return SM_EXC; }
+    return SM_LITERAL;
+}
+
+// uid piecewise-arithmetic: count maximal segments where
+// uid[i] = uid[segStart] + (i-segStart)*step. Dense groups show ~1 jump
+// per ~44 records (inter-source index gaps), so a segment list — not a
+// single arithmetic fit — is the right model. Returns segment count.
+int uidSegments(const Group& g)
+{
+    int n = g.count();
+    if (n < 3) return n; // 0,1,2 records need no segment table
+    int segs = 1;
+    int start = 0;
+    double step = g.uid[1] - g.uid[0];
+    for (int i = 2; i < n; ++i)
+    {
+        double expect = g.uid[start] + (i - start) * step;
+        if (std::fabs(g.uid[i] - expect) > 1e-6)
+        {
+            // close segment; new segment starts at i-1 so it has two
+            // points to define its own step (i-1 matched old seg, i is new)
+            segs++;
+            start = i - 1;
+            step = g.uid[i] - g.uid[i - 1];
+            // recheck current i against new segment trivially true
+        }
+    }
+    return segs;
+}
+
+static const int UID_SEG_MAX = 8; // eligibility cap on uid segments/group
+
 struct BlockAnalyzer {
-    // Accumulates records of one timestamp; flushes on time change.
     double t = -1;
-    std::vector<double> rec;  // 5-stride
+    std::vector<double> rec;  // 5-stride, current timestamp span
     SideStats& st;
-    int sectBase;
-    // RUN state persists across block boundaries (leftover stream)
+
+    // RUN state persists across block boundaries
     bool runLive = false;
     double rt0 = 0, rdt = 0, ruid0 = 0, rstack0 = 0;
     double ruidStep = 0, rstackStep = 0;
@@ -57,18 +123,17 @@ struct BlockAnalyzer {
     bool rStackArith = true, rUidArith = true;
     double rData = -1, rLen = -1;
     double rLastT = 0, rLastUid = 0, rLastStack = 0;
-    // notes already counted RUN-eligible inside current run (avoid double count w/ union)
-    std::vector<char> recBlockOk;  // parallel to rec: 1 if this note BLOCK-eligible
+    std::vector<char> recBlockOk;
 
     explicit BlockAnalyzer(SideStats& s) : st(s) {}
 
     void feedRunCandidate(double tm, double data, double len, double stack, double uid)
     {
-        // Try to extend current RUN candidate; else restart.
         if (!runLive)
         {
             runLive = true; rcount = 1;
-            rt0 = tm; rdt = 0; ruid0 = rstack0 = 0; ruidStep = rstackStep = 0;
+            rt0 = tm; rdt = 0; ruid0 = uid; rstack0 = stack;
+            ruidStep = rstackStep = 0;
             rData = data; rLen = len; rStackArith = rUidArith = true;
             rLastT = tm; rLastUid = uid; rLastStack = stack;
             return;
@@ -77,7 +142,6 @@ struct BlockAnalyzer {
         bool ext = false;
         if (rcount == 1)
         {
-            // second point establishes dt; ruid0/rstack0 keep FIRST values
             if (data == rData && len == rLen && ndt > 0)
             {
                 rdt = ndt;
@@ -94,7 +158,6 @@ struct BlockAnalyzer {
         }
         if (ext)
         {
-            // arithmetic checks vs first
             double eu = ruid0 + rcount * ruidStep;
             double es = rstack0 + rcount * rstackStep;
             if (std::fabs(uid - eu) > 1e-6) rUidArith = false;
@@ -103,9 +166,7 @@ struct BlockAnalyzer {
             rLastT = tm; rLastUid = uid; rLastStack = stack;
             return;
         }
-        // close run
         closeRun();
-        // restart candidate with this record
         runLive = true; rcount = 1;
         rt0 = tm; rdt = 0; ruid0 = uid; rstack0 = stack;
         ruidStep = rstackStep = 0; rData = data; rLen = len;
@@ -117,7 +178,6 @@ struct BlockAnalyzer {
     {
         if (!runLive) return;
         runLive = false;
-        // RUN-eligible needs >=4 notes AND arithmetic stack+uid.
         if (rcount >= 4 && rStackArith && rUidArith)
         {
             int s = st.sectOf(rt0);
@@ -138,16 +198,17 @@ struct BlockAnalyzer {
     {
         if (rec.empty()) return;
         int s = st.sectOf(t);
-        st.total[s] += double(rec.size() / 5);
-        recBlockOk.assign(rec.size() / 5, 0);
+        int n = int(rec.size() / 5);
+        st.total[s] += n;
+        recBlockOk.assign(n, 0);
+
         // group by (data,lengthMs) preserving first-seen order
         std::vector<Group> groups;
         std::unordered_map<long long, int> gidx;
         gidx.reserve(16);
         for (size_t k = 0; k + 4 < rec.size(); k += 5)
         {
-            double tm = rec[k], data = rec[k+1], len = rec[k+2];
-            double stack = rec[k+3], uid = rec[k+4];
+            double data = rec[k+1], len = rec[k+2];
             long long key = (long long)(data * 1024.0 + len);
             auto it = gidx.find(key);
             int gi;
@@ -155,51 +216,61 @@ struct BlockAnalyzer {
             {
                 gi = int(groups.size());
                 gidx[key] = gi;
-                Group g; g.stack0 = stack; g.uid0 = uid;
-                g.lastStack = stack; g.lastUid = uid; g.count = 1;
-                groups.push_back(g);
+                Group g;
+                g.st.push_back(rec[k+3]);
+                g.uid.push_back(rec[k+4]);
+                groups.push_back(std::move(g));
             }
             else
             {
                 gi = it->second;
-                Group& g = groups[gi];
-                if (g.count == 1)
-                {
-                    g.stackStep = stack - g.stack0;
-                    g.uidStep = uid - g.uid0;
-                }
-                else
-                {
-                    if (std::fabs(stack - (g.stack0 + g.count * g.stackStep)) > 1e-6) g.stackArith = false;
-                    if (std::fabs(uid - (g.uid0 + g.count * g.uidStep)) > 1e-6) g.uidArith = false;
-                }
-                g.lastStack = stack; g.lastUid = uid;
-                g.count++;
+                groups[gi].st.push_back(rec[k+3]);
+                groups[gi].uid.push_back(rec[k+4]);
             }
         }
-        // verdict: whole timestamp span is BLOCK-eligible iff every group
-        // is arithmetic in both stack and uid.
-        bool allOk = true;
+
+        // verdict per group; span is BLOCK-eligible iff every group is.
+        bool allOk = n >= 2;
+        int totalExc = 0, totalUidSegs = 0;
+        int failU = 0, failS = 0;
         for (const Group& g : groups)
-            if (!g.stackArith || !g.uidArith) allOk = false;
-        if (allOk && groups.size() >= 1 && rec.size() / 5 >= 2)
         {
-            int n = int(rec.size() / 5);
+            int exc = 0;
+            StackMode m = classifyStack(g, &exc);
+            int usegs = uidSegments(g);
+            bool uOk = usegs <= UID_SEG_MAX;
+            if (uOk && m != SM_LITERAL)
+            {
+                if (m == SM_CONST) st.modeConst[s] += g.count();
+                else if (m == SM_ARITH) st.modeArith[s] += g.count();
+                else st.modeExc[s] += g.count();
+                totalExc += exc;
+                totalUidSegs += usegs;
+            }
+            else
+            {
+                allOk = false;
+                if (!uOk) failU += g.count();
+                if (m == SM_LITERAL) failS += g.count();
+            }
+        }
+        if (allOk)
+        {
             st.blockOk[s] += n;
             st.unionOk[s] += n;
+            st.excEntries[s] += totalExc * 2 + totalUidSegs * 3; // exc=(idx,val), seg=(start,step)~3
+            st.descFields[s] += double(groups.size()) * 8.0; // ~8 slots/group hdr
             for (int i = 0; i < n; ++i) recBlockOk[i] = 1;
         }
         else
         {
-            int n = int(rec.size() / 5);
-            for (const Group& g : groups)
-            {
-                if (!g.stackArith) st.failStack[s] += g.count;
-                if (!g.uidArith) st.failUid[s] += g.count;
-            }
+            st.failUid[s] += failU;
+            st.failStack[s] += failS;
             st.failShape[s] += n;
+            // mode counters above still record what *would* be coverable;
+            // union only credits fully-covered spans.
         }
-        // feed non-BLOCK notes into RUN analyzer (leftover stream, emit order)
+
         for (size_t k = 0; k + 4 < rec.size(); k += 5)
         {
             int idx = int(k / 5);
@@ -228,13 +299,11 @@ struct BlockAnalyzer {
 
 int main(int argc, char** argv)
 {
-    if (argc < 2) { std::printf("usage: coverage_probe <file.raid> [pollMs]\n"); return 2; }
+    if (argc < 2) { std::printf("usage: coverage_probe <file.raid> [pollMs] [durMs]\n"); return 2; }
     double pollMs = argc > 2 ? std::atof(argv[2]) : 8.0;
     char err[512] = {0};
     void* eng = gh_engine_open(argv[1], err, sizeof(err));
     if (!eng) { std::printf("open failed: %s\n", err); return 1; }
-    // No duration query in the ABI — poll a fixed generous horizon; polls
-    // past chart end are cheap no-ops once fedUs reaches the last event.
     const double durMs = argc > 3 ? std::atof(argv[3]) : 400000.0;
 
     SideStats st[2];
@@ -257,25 +326,35 @@ int main(int argc, char** argv)
     for (int side = 0; side < 2; ++side)
     {
         std::printf("\n=== %s ===\n", names[side]);
-        std::printf("%8s %12s %12s %12s %12s %12s %12s %12s\n",
-            "t(s)", "total", "block%", "run%", "union%", "lit%", "failStk", "failUid");
-        double gt=0, gb=0, gr=0, gu=0;
+        std::printf("%8s %12s %9s %9s %9s %8s %8s %8s %8s %10s %10s\n",
+            "t(s)", "total", "blk%", "run%", "uni%", "lit%", "const", "arith", "exc",
+            "exc/n", "enc/n");
+        double gt=0, gb=0, gr=0, gu=0, ge=0, gd=0;
         for (int s = 0; s < SideStats::SECT; ++s)
         {
             double tot = st[side].total[s];
             if (tot <= 0) continue;
             gt += tot; gb += st[side].blockOk[s]; gr += st[side].runOk[s];
-            gu += st[side].unionOk[s];
-            std::printf("%8d %12.0f %11.1f%% %11.1f%% %11.1f%% %11.1f%% %12.0f %12.0f\n",
+            gu += st[side].unionOk[s]; ge += st[side].excEntries[s];
+            gd += st[side].descFields[s];
+            double cov = st[side].blockOk[s] + st[side].runOk[s];
+            double encSlots = st[side].descFields[s] + st[side].excEntries[s];
+            std::printf("%8d %12.0f %8.1f%% %8.1f%% %8.1f%% %8.1f%% %8.0f %8.0f %8.0f %9.3f %9.3f\n",
                 s * 10, tot,
                 100.0 * st[side].blockOk[s] / tot,
                 100.0 * st[side].runOk[s] / tot,
-                100.0 * st[side].unionOk[s] / tot,
-                100.0 * (tot - st[side].unionOk[s]) / tot,
-                st[side].failStack[s], st[side].failUid[s]);
+                100.0 * cov / tot,
+                100.0 * (tot - cov) / tot,
+                st[side].modeConst[s], st[side].modeArith[s], st[side].modeExc[s],
+                cov > 0 ? st[side].excEntries[s] / cov : 0.0,
+                cov > 0 ? encSlots / cov : 0.0);
         }
-        std::printf("TOTAL    %12.0f %11.1f%% %11.1f%% %11.1f%%\n",
-            gt, 100.0*gb/gt, 100.0*gr/gt, 100.0*gu/gt);
+        double covAll = gb + gr;
+        double encAll = gd + ge;
+        std::printf("TOTAL    %12.0f %8.1f%% %8.1f%% %8.1f%%  exc/n=%.3f enc/n=%.3f (literal=5.0)\n",
+            gt, 100.0*gb/gt, 100.0*gr/gt, 100.0*covAll/gt,
+            covAll > 0 ? ge / covAll : 0.0,
+            covAll > 0 ? encAll / covAll : 0.0);
     }
     return 0;
 }
