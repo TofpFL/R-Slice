@@ -314,11 +314,13 @@ bool ChartStream::pumpPackedNotes(int64_t startUs, int64_t endUs,
                                   size_t room0, size_t room1,
                                   uint64_t minIndex, uint64_t& lastIndex,
                                   int64_t& lastTimeUs, bool& completed,
-                                  uint64_t& stackSum, std::string& err) {
+                                  uint64_t& stackSum, PendFmt2* fmt2,
+                                  std::string& err) {
     harvestPrefetch();
     return reader_.rangeWindowPackedNotes(startUs, endUs, out0, out1,
                                           room0, room1, minIndex, lastIndex,
-                                          lastTimeUs, completed, stackSum, err);
+                                          lastTimeUs, completed, stackSum,
+                                          fmt2, err);
 }
 
 void ChartStream::prefetch(int64_t startUs, int64_t endUs,

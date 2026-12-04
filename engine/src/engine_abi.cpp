@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -113,6 +114,21 @@ struct AbiEngine {
     size_t notePendPos[2] = {0, 0};
     size_t maxBuffered = kMaxBufferedEvents;
 
+    // Format-2 pend element stream (RUN_DESCRIPTOR_ABI.md v2). Active
+    // when pendFormat == 2 — raid engines default to 2 unless
+    // RAID_JUDGE_STRICT is set or the consumer pinned 1 via
+    // gh_engine_set_pend_format. JSON engines always stay on 1.
+    PendFmt2 fmt2;
+    int pendFormat = 1;
+    // Live format-2 queue accounting: logical notes / elements currently
+    // in notePend (unconsumed). Maintained incrementally — emitter
+    // accepts fold in after each pumpPackedNotes call, literal appends
+    // (drainPendingNotes) count directly, consume/expire subtract.
+    uint64_t pendLiveLogical[2] = {0, 0};
+    uint64_t pendLiveElements[2] = {0, 0};
+    uint64_t fmt2SeenAccepted[2] = {0, 0};
+    uint64_t fmt2SeenElements[2] = {0, 0};
+
     double lastPumpMs = 0, lastConvertMs = 0;
     std::string lastErr;
 
@@ -207,6 +223,17 @@ std::string findMetadataJson(const std::string& chartPath) {
 size_t notePendCap();
 size_t notePendCount(const AbiEngine& eng, int side);
 
+// Format-2 pend element stream helpers (RUN_DESCRIPTOR_ABI.md v2) —
+// defined below with the rest of the pend machinery.
+bool fmt2Active(const AbiEngine& eng);
+size_t pendElementCap();
+size_t pendByteCap();
+void foldFmt2(AbiEngine& eng);
+size_t pendLiveLogicalCount(const AbiEngine& eng, int side);
+void consumeElements(AbiEngine& eng, int side, size_t count);
+int32_t pendExpireFmt2(AbiEngine& eng, int side, double songStartMs,
+                       double hitWindowStartMs, GhPendExpire* out);
+
 bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
                     std::string& err, bool notesOnly = false) {
     // horizonMs <= 0 keeps the historical fixed lookahead; callers that
@@ -224,8 +251,12 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
     //  - default (C API / tests): 7-double pending records into
     //    pendingNotes, later split into notePend by drainPendingNotes.
     const auto backlog = [&eng, notesOnly]() -> size_t {
-        if (notesOnly)
+        if (notesOnly) {
+            if (fmt2Active(eng))
+                return size_t(eng.pendLiveLogical[0] +
+                              eng.pendLiveLogical[1]);
             return notePendCount(eng, 0) + notePendCount(eng, 1);
+        }
         return (eng.pendingNotes.size() - eng.pendingPos) / 7;
     };
     {
@@ -246,13 +277,45 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
                 // (unconsumed) records; the pump stops at the first
                 // playable event whose side queue is full — the same
                 // backpressure drainPendingNotes used to apply.
-                const size_t live0 = notePendCount(eng, 0);
-                const size_t live1 = notePendCount(eng, 1);
+                // Format 2: room is in LOGICAL notes; the element and
+                // byte budgets additionally throttle emission (spec §7).
+                const bool f2 = fmt2Active(eng);
+                const size_t live0 = f2 ? size_t(eng.pendLiveLogical[0])
+                                        : notePendCount(eng, 0);
+                const size_t live1 = f2 ? size_t(eng.pendLiveLogical[1])
+                                        : notePendCount(eng, 1);
                 const size_t pcap = notePendCap();
-                const size_t room0 =
-                    pcap > live0 ? pcap - live0 : 0;
-                const size_t room1 =
-                    pcap > live1 ? pcap - live1 : 0;
+                size_t room0 = pcap > live0 ? pcap - live0 : 0;
+                size_t room1 = pcap > live1 ? pcap - live1 : 0;
+                if (f2) {
+                    const size_t ecap = pendElementCap();
+                    const size_t bcap = pendByteCap();
+                    // Unflushed emitter spans are committed debt already
+                    // counted in pendLiveLogical; reserve their worst-case
+                    // literal footprint (5 doubles/record, 1 element each)
+                    // so the byte/element budgets can't be overrun by the
+                    // end-of-call flush.
+                    const size_t pendRec0 = eng.fmt2.sides[0].rec.size() / 5;
+                    const size_t pendRec1 = eng.fmt2.sides[1].rec.size() / 5;
+                    const size_t d0 =
+                        eng.notePend[0].size() - eng.notePendPos[0];
+                    const size_t d1 =
+                        eng.notePend[1].size() - eng.notePendPos[1];
+                    const uint64_t effE0 =
+                        eng.pendLiveElements[0] + pendRec0;
+                    const uint64_t effE1 =
+                        eng.pendLiveElements[1] + pendRec1;
+                    const size_t used0 = d0 + 5 * pendRec0;
+                    const size_t used1 = d1 + 5 * pendRec1;
+                    const size_t byteRoom0 =
+                        bcap > used0 ? (bcap - used0) / 5 : 0;
+                    const size_t byteRoom1 =
+                        bcap > used1 ? (bcap - used1) / 5 : 0;
+                    room0 = std::min(room0, byteRoom0);
+                    room1 = std::min(room1, byteRoom1);
+                    if (effE0 >= ecap) room0 = 0;
+                    if (effE1 >= ecap) room1 = 0;
+                }
                 if (room0 == 0 && room1 == 0) break;
                 const size_t b0 = eng.notePend[0].size();
                 const size_t b1 = eng.notePend[1].size();
@@ -262,18 +325,26 @@ bool pumpAndConvert(AbiEngine& eng, double nowMs, double horizonMs,
                 int64_t lastTimeUs = eng.fedUs;
                 bool completed = true;
                 uint64_t stackSum = 0;
+                const uint64_t accB0 = eng.fmt2.sides[0].acceptedTotal;
+                const uint64_t accB1 = eng.fmt2.sides[1].acceptedTotal;
                 if (!eng.stream->pumpPackedNotes(
                         eng.fedUs, sliceEnd, eng.notePend[0],
                         eng.notePend[1], room0, room1,
                         eng.fedIndex, lastIdx, lastTimeUs, completed,
-                        stackSum, err)) {
+                        stackSum, f2 ? &eng.fmt2 : nullptr, err)) {
+                    if (f2) foldFmt2(eng);  // accepts may have landed
                     eng.lastPumpMs = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - p0).count();
                     return false;
                 }
-                const size_t emitted =
-                    (eng.notePend[0].size() - b0 +
-                     eng.notePend[1].size() - b1) / 5;
+                // fedEvents counts playable records accepted — format 2
+                // tracks them as logical notes (acceptedTotal deltas).
+                const size_t emitted = f2
+                    ? size_t((eng.fmt2.sides[0].acceptedTotal - accB0) +
+                             (eng.fmt2.sides[1].acceptedTotal - accB1))
+                    : (eng.notePend[0].size() - b0 +
+                       eng.notePend[1].size() - b1) / 5;
+                if (f2) foldFmt2(eng);
                 eng.fedEvents += emitted;
                 eng.fedStack += stackSum;
                 if (emitted > 0) {
@@ -425,6 +496,310 @@ size_t notePendCount(const AbiEngine& eng, int side) {
     return (eng.notePend[side].size() - eng.notePendPos[side]) / 5;
 }
 
+// ---- format-2 element stream (RUN_DESCRIPTOR_ABI.md v2) --------------
+// Element walk helpers shared by the C API and pend_expire. Layout:
+//   literal: [timeMs>=0, data, lengthMs, stack, uid]          (5 doubles)
+//   BLOCK :  [-1, timeMs, G, per-group {data, lengthMs, count,
+//             stackMode, stack0, stackStep, excCount,
+//             exc(2*excCount), uidSegCount, uidSegs(3*uidSegCount)}]
+//   RUN   :  [-2, t0, dt, count, data, lengthMs, stack0,
+//             stackStep, uid0, uidStep]                       (10 doubles)
+// Field counts are validated so a corrupt stream can't send the walk
+// out of bounds; 0 means "not a valid element".
+
+size_t pendElemSize(const double* p) {
+    if (p[0] >= 0.0) return 5;
+    if (p[0] == -2.0) return 10;
+    if (p[0] != -1.0) return 0;
+    const int64_t G = int64_t(p[2]);
+    if (G < 1 || G > 4096) return 0;
+    size_t off = 3;
+    for (int64_t g = 0; g < G; ++g) {
+        const double excD = p[off + 6];
+        const int64_t exc = int64_t(excD);
+        if (excD != double(exc) || exc < 0 || exc > 65536) return 0;
+        const size_t segPos = off + 7 + 2 * size_t(exc);
+        const double segsD = p[segPos];
+        const int64_t segs = int64_t(segsD);
+        if (segsD != double(segs) || segs < 1 || segs > 64) return 0;
+        off = segPos + 1 + 3 * size_t(segs);
+    }
+    return off;
+}
+
+// First-note timeMs of the element (literal: tag; BLOCK/RUN: [1]).
+double pendElemTime(const double* p) {
+    return p[0] >= 0.0 ? p[0] : p[1];
+}
+
+// Logical notes (physical count — stack multiplicity NOT applied).
+double pendElemLogical(const double* p) {
+    if (p[0] >= 0.0) return 1.0;
+    if (p[0] == -2.0) return p[3];
+    if (p[0] != -1.0) return 0.0;
+    const int64_t G = int64_t(p[2]);
+    if (G < 1 || G > 4096) return 0.0;
+    double n = 0;
+    size_t off = 3;
+    for (int64_t g = 0; g < G; ++g) {
+        n += p[off + 2];
+        const int64_t exc = int64_t(p[off + 6]);
+        const int64_t segs = int64_t(p[off + 7 + 2 * size_t(exc)]);
+        off += 8 + 2 * size_t(exc) + 3 * size_t(segs);
+    }
+    return n;
+}
+
+bool fmt2Active(const AbiEngine& eng) {
+    return eng.stream != nullptr && eng.pendFormat == 2;
+}
+
+// Format-2 budgets (spec §7): pendLogicalCap = RAID_NOTE_CAP (shared
+// with format 1 via notePendCap), pendElementCap = RAID_PEND_ELEMS
+// (default 1<<20 elements/side), pendByteCap = RAID_PEND_BYTES
+// (default 1<<24 doubles/side).
+size_t pendElementCap() {
+    static const size_t cap = [] {
+        const char* e = std::getenv("RAID_PEND_ELEMS");
+        const long v = e ? std::strtol(e, nullptr, 10) : 0;
+        return size_t(v > 0 ? std::min<long>(v, 1 << 24) : 1 << 20);
+    }();
+    return cap;
+}
+
+size_t pendByteCap() {
+    static const size_t cap = [] {
+        const char* e = std::getenv("RAID_PEND_BYTES");
+        const long long v = e ? std::strtoll(e, nullptr, 10) : 0;
+        return size_t(v > 0 ? v : (1ll << 24));
+    }();
+    return cap;
+}
+
+// Fold emitter accept/element deltas into the live queue counters.
+// Call after every pumpPackedNotes (and after a format-downgrade
+// flushAllLiteral) so pendLive* mirrors notePend contents.
+void foldFmt2(AbiEngine& eng) {
+    for (int s = 0; s < 2; ++s) {
+        eng.pendLiveLogical[s] +=
+            eng.fmt2.sides[s].acceptedTotal - eng.fmt2SeenAccepted[s];
+        eng.pendLiveElements[s] +=
+            eng.fmt2.sides[s].elementsTotal - eng.fmt2SeenElements[s];
+        eng.fmt2SeenAccepted[s] = eng.fmt2.sides[s].acceptedTotal;
+        eng.fmt2SeenElements[s] = eng.fmt2.sides[s].elementsTotal;
+    }
+}
+
+size_t pendLiveLogicalCount(const AbiEngine& eng, int side) {
+    return fmt2Active(eng) ? size_t(eng.pendLiveLogical[side])
+                           : notePendCount(eng, side);
+}
+
+// Format-2 consume: drop `count` ELEMENTS (not records) from the front
+// of side's queue and update the live counters.
+void consumeElements(AbiEngine& eng, int side, size_t count) {
+    std::vector<double>& v = eng.notePend[side];
+    const double* base = v.data();
+    size_t pos = eng.notePendPos[side];
+    size_t i = 0;
+    double logical = 0;
+    for (; i < count; ++i) {
+        const double* p = base + pos;
+        const size_t sz = pendElemSize(p);
+        if (sz == 0) break;  // corrupt — stop rather than overrun
+        logical += pendElemLogical(p);
+        pos += sz;
+    }
+    eng.notePendPos[side] = pos;
+    eng.pendLiveElements[side] =
+        i < eng.pendLiveElements[side] ? eng.pendLiveElements[side] - i : 0;
+    const uint64_t l = uint64_t(logical);
+    eng.pendLiveLogical[side] =
+        l < eng.pendLiveLogical[side] ? eng.pendLiveLogical[side] - l : 0;
+    compactPrefix(v, eng.notePendScratch[side], eng.notePendPos[side],
+                  kCompactThreshold * 5);
+}
+
+// Stats for one judged literal/BLOCK element: logical note count,
+// series-evaluated stack sum (spec §3.1.1 — no per-note expansion),
+// and representative (first-record) data/uid fields.
+void pendElemJudgedStats(const double* e, double& logical,
+                         double& stackSum, double& firstData,
+                         double& firstUid) {
+    if (e[0] >= 0.0) {  // literal
+        logical = 1.0;
+        const double s = e[3];
+        stackSum = s > 0 ? s : 1.0;
+        firstData = e[1];
+        firstUid = e[4];
+        return;
+    }
+    logical = 0;
+    stackSum = 0;
+    const int64_t G = int64_t(e[2]);
+    size_t off = 3;
+    bool first = true;
+    for (int64_t g = 0; g < G; ++g) {
+        const double cnt = e[off + 2];
+        const int64_t mode = int64_t(e[off + 3]);
+        const double s0 = e[off + 4];
+        const double step = e[off + 5];
+        const int64_t exc = int64_t(e[off + 6]);
+        const size_t segPos = off + 7 + 2 * size_t(exc);
+        const int64_t segs = int64_t(e[segPos]);
+        if (first) {
+            first = false;
+            firstData = e[off];
+            firstUid = e[segPos + 2];  // seg0 uidAtStart (startIdx==0)
+        }
+        // Stack series sum: count*s0 + step*count*(count-1)/2, plus
+        // absolute exception overrides (EXC mode only).
+        double sum = cnt * s0 + step * cnt * (cnt - 1.0) / 2.0;
+        if (mode == 3) {
+            for (int64_t k = 0; k < exc; ++k) {
+                const double idx = e[off + 7 + 2 * size_t(k)];
+                const double val = e[off + 7 + 2 * size_t(k) + 1];
+                sum += val - (s0 + idx * step);
+            }
+        }
+        stackSum += sum;
+        logical += cnt;
+        off = segPos + 1 + 3 * size_t(segs);
+    }
+}
+
+// Format-2 pend_expire (spec §4): walk elements from the cursor and
+// drop the prefix whose first-note time < bound =
+// max(songStart, hitWindowStart). Literal/BLOCK are atomic; RUN splits
+// at the bound (defensive — the emitter never produces RUN yet).
+// Judged band [songStart, hitWindowStart) accumulates logical counts
+// and series-evaluated stack sums — O(elements), not O(notes).
+int32_t pendExpireFmt2(AbiEngine& eng, int side, double songStartMs,
+                       double hitWindowStartMs, GhPendExpire* out) {
+    std::vector<double>& v = eng.notePend[side];
+    const size_t pos = eng.notePendPos[side];
+    const size_t live = v.size() - pos;
+    if (live == 0) return 0;
+    const double* base = v.data() + pos;
+    const double bound = std::max(songStartMs, hitWindowStartMs);
+
+    double judgedN = 0, judgedStack = 0, silentN = 0;
+    double droppedLogical = 0;    // literal-equivalent notes removed
+    uint64_t droppedElements = 0; // elements fully removed
+    bool haveJudged = false;
+    double jFirstT = 0, jLastT = 0, jFirstData = 0, jFirstUid = 0;
+    size_t off = 0;               // doubles consumed from live region
+
+    while (off < live) {
+        const double* e = base + off;
+        const size_t sz = pendElemSize(e);
+        if (sz == 0) break;  // corrupt — leave the rest untouched
+        if (e[0] == -2.0) {
+            // RUN: monotone t_i = t0 + i*dt; expired prefix length
+            // k = clamp(floor((bound - t0)/dt) + 1, 0, count).
+            const double t0 = e[1], dt = e[2], cnt = e[3];
+            const double s0 = e[6], sStep = e[7];
+            const double u0 = e[8], uStep = e[9];
+            int64_t k = 0;
+            if (dt > 0)
+                k = int64_t(std::floor((bound - t0) / dt)) + 1;
+            else if (t0 < bound)
+                k = int64_t(cnt);
+            if (k < 0) k = 0;
+            if (k > int64_t(cnt)) k = int64_t(cnt);
+            if (k == 0) break;  // first note already >= bound
+            // Judged sub-band within the head: notes i in [0,k) with
+            // songStart <= t_i < hitWindowStart.
+            int64_t iLo = 0, iHi = k;
+            if (dt > 0) {
+                iLo = int64_t(std::ceil((songStartMs - t0) / dt));
+                iHi = int64_t(std::ceil((hitWindowStartMs - t0) / dt));
+                if (iLo < 0) iLo = 0;
+                if (iHi > k) iHi = k;
+                if (iLo > iHi) iLo = iHi;
+            } else {
+                // dt <= 0: all head notes share t0 — judged iff t0 is
+                // inside the band, else all silent.
+                iLo = 0;
+                iHi = (t0 >= songStartMs && t0 < hitWindowStartMs) ? k : 0;
+            }
+            const int64_t nj = iHi - iLo;
+            if (nj > 0) {
+                if (!haveJudged) {
+                    haveJudged = true;
+                    jFirstT = t0 + double(iLo) * dt;
+                    jFirstData = e[4];
+                    jFirstUid = u0 + double(iLo) * uStep;
+                }
+                jLastT = t0 + double(iHi - 1) * dt;
+                judgedN += double(nj);
+                // stack_i = s0 + i*sStep over [iLo, iHi)
+                judgedStack += double(nj) * (s0 + double(iLo) * sStep) +
+                    sStep * double(nj) * double(nj - 1) / 2.0;
+            }
+            silentN += double(k) - double(nj);
+            droppedLogical += double(k);
+            if (k == int64_t(cnt)) {
+                ++droppedElements;
+                off += sz;
+                continue;
+            }
+            // Split: rewrite the tail in place — element count stays 1,
+            // head notes are gone. Stop the walk (tail t0 >= bound).
+            double* w = const_cast<double*>(e);
+            w[1] = t0 + double(k) * dt;
+            w[3] = cnt - double(k);
+            w[6] = s0 + double(k) * sStep;
+            w[8] = u0 + double(k) * uStep;
+            break;
+        }
+        // Literal / BLOCK: atomic — first-note time decides.
+        const double t0 = pendElemTime(e);
+        if (t0 >= bound) break;
+        double logical = 0, stackSum = 0, firstData = 0, firstUid = 0;
+        pendElemJudgedStats(e, logical, stackSum, firstData, firstUid);
+        if (t0 >= songStartMs && t0 < hitWindowStartMs) {
+            if (!haveJudged) {
+                haveJudged = true;
+                jFirstT = t0;
+                jFirstData = firstData;
+                jFirstUid = firstUid;
+            }
+            jLastT = t0;
+            judgedN += logical;
+            judgedStack += stackSum;
+        } else {
+            silentN += logical;
+        }
+        droppedLogical += logical;
+        ++droppedElements;
+        off += sz;
+    }
+
+    if (off == 0 && droppedElements == 0) return 0;
+    eng.notePendPos[side] += off;
+    eng.pendLiveElements[side] -= droppedElements;
+    const uint64_t dl = uint64_t(droppedLogical);
+    eng.pendLiveLogical[side] =
+        dl < eng.pendLiveLogical[side] ? eng.pendLiveLogical[side] - dl : 0;
+    compactPrefix(v, eng.notePendScratch[side], eng.notePendPos[side],
+                  kCompactThreshold * 5);
+    if (out) {
+        out->judgedCount = judgedN;
+        out->stackSum = judgedStack;
+        out->silentCount = silentN;
+        if (haveJudged) {
+            out->firstTimeMs = jFirstT;
+            out->lastTimeMs = jLastT;
+            out->firstData = jFirstData;
+            out->firstUid = jFirstUid;
+        }
+        out->physicalRecords = droppedLogical;
+        out->elementCount = double(droppedElements);
+    }
+    return int32_t(judgedN);
+}
+
 // Drains pending records into the per-side notePend queues, preserving
 // per-side time order. Stops at the first playable note whose side pend
 // is full — everything before it is consumed (dropped events included),
@@ -433,13 +808,17 @@ void drainPendingNotes(AbiEngine& eng) {
     const size_t avail = (eng.pendingNotes.size() - eng.pendingPos) / 7;
     const double* src = eng.pendingNotes.data() + eng.pendingPos;
     const size_t cap = notePendCap();
+    const bool f2 = fmt2Active(eng);
     size_t i = 0;
     for (; i < avail; ++i) {
         const double* r = src + i * 7;
         const int lane = int32_t(r[1]);
         const int side = int32_t(r[2]);
         if (lane < 0 || lane > 3 || (side != 0 && side != 1)) continue;
-        if (notePendCount(eng, side) >= cap) break;
+        // Format 2 caps against LOGICAL notes; literals appended here
+        // are valid elements, so the live counters track them too.
+        if (f2 ? size_t(eng.pendLiveLogical[side]) >= cap
+               : notePendCount(eng, side) >= cap) break;
         std::vector<double>& pend = eng.notePend[side];
         const size_t old = pend.size();
         pend.resize(old + 5);
@@ -449,6 +828,10 @@ void drainPendingNotes(AbiEngine& eng) {
         f[2] = r[3];
         f[3] = r[5] > 1.0 ? r[5] : 1.0;
         f[4] = r[6];
+        if (f2) {
+            ++eng.pendLiveLogical[side];
+            ++eng.pendLiveElements[side];
+        }
     }
     eng.pendingPos += i * 7;
     compactPrefix(eng.pendingNotes, eng.pendingNotesScratch, eng.pendingPos,
@@ -513,6 +896,12 @@ void* gh_engine_open(const char* path, char* err, size_t errLen) {
         if (const char* s = std::getenv("RAID_PREFETCH")) {
             eng->prefetchEnabled = std::atoi(s) != 0;
         }
+        // Pend format (RUN_DESCRIPTOR_ABI.md v2): raid engines emit
+        // format-2 elements by default; RAID_JUDGE_STRICT (presence,
+        // matching the Haxe flag) pins format 1 — the bit-identical
+        // literal reference path. Consumers may re-negotiate via
+        // gh_engine_set_pend_format before feeding.
+        eng->pendFormat = std::getenv("RAID_JUDGE_STRICT") ? 1 : 2;
     }
     return eng.release();
 }
@@ -653,6 +1042,8 @@ int32_t gh_engine_poll_notes(void* engine, double nowMs, double horizonMs) {
     auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
     const size_t before =
         eng.notePend[0].size() + eng.notePend[1].size();
+    const uint64_t elBefore =
+        eng.pendLiveElements[0] + eng.pendLiveElements[1];
     gh::raid::drainPendingNotes(eng);
 
     if (!eng.stream) {
@@ -696,6 +1087,11 @@ int32_t gh_engine_poll_notes(void* engine, double nowMs, double horizonMs) {
     } else {
         gh::raid::drainPendingNotes(eng);
     }
+    if (eng.pendFormat == 2) {
+        // Element count appended this call (BLOCK covers many notes).
+        return int32_t((eng.pendLiveElements[0] + eng.pendLiveElements[1]) -
+                       elBefore);
+    }
     return int32_t((eng.notePend[0].size() + eng.notePend[1].size() -
                     before) / 5);
 }
@@ -703,7 +1099,10 @@ int32_t gh_engine_poll_notes(void* engine, double nowMs, double horizonMs) {
 const double* gh_engine_pend_data(void* engine, int32_t side) {
     if (!engine || side < 0 || side > 1) return nullptr;
     auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
-    // notePendPos is an element cursor (5 doubles per record) — no *5 here.
+    // notePendPos is an element cursor (5 doubles per record on format
+    // 1, variable-length elements on format 2) — no *5 here. Every
+    // element is >= 5 doubles, so (size-pos)/5 == 0 iff the queue is
+    // empty on either format.
     if (gh::raid::notePendCount(eng, side) == 0) return nullptr;
     return eng.notePend[side].data() + eng.notePendPos[side];
 }
@@ -711,12 +1110,20 @@ const double* gh_engine_pend_data(void* engine, int32_t side) {
 int32_t gh_engine_pend_count(void* engine, int32_t side) {
     if (!engine || side < 0 || side > 1) return 0;
     auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
+    // ELEMENT count, not logical notes: on format 2 a BLOCK element can
+    // carry thousands of notes. Format 1: every record is one element.
+    if (eng.pendFormat == 2)
+        return int32_t(eng.pendLiveElements[side]);
     return int32_t(gh::raid::notePendCount(eng, side));
 }
 
 void gh_engine_pend_consume(void* engine, int32_t side, int32_t count) {
     if (!engine || side < 0 || side > 1 || count <= 0) return;
     auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
+    if (eng.pendFormat == 2) {
+        gh::raid::consumeElements(eng, side, size_t(count));
+        return;
+    }
     const size_t avail = gh::raid::notePendCount(eng, side);
     const size_t n = std::min<size_t>(avail, size_t(count));
     eng.notePendPos[side] += n * 5;
@@ -725,12 +1132,99 @@ void gh_engine_pend_consume(void* engine, int32_t side, int32_t count) {
                             gh::raid::kCompactThreshold * 5);
 }
 
+int32_t gh_engine_pend_format(void* engine) {
+    if (!engine) return 1;
+    return static_cast<gh::raid::AbiEngine*>(engine)->pendFormat;
+}
+
+int32_t gh_engine_set_pend_format(void* engine, int32_t fmt) {
+    if (!engine || (fmt != 1 && fmt != 2)) return -1;
+    auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
+    if (!eng.stream || eng.pendFormat == fmt) return eng.stream ? 0 : -1;
+    if (fmt == 2) {
+        // Upgrade: the queue holds only literals so far (format 1 never
+        // emits elements) — valid format-2 elements. Initialize the
+        // live counters by walking it once.
+        for (int s = 0; s < 2; ++s) {
+            const double* base = eng.notePend[s].data();
+            size_t pos = eng.notePendPos[s];
+            const size_t end = eng.notePend[s].size();
+            uint64_t elems = 0, logical = 0;
+            while (pos < end) {
+                const size_t sz = gh::raid::pendElemSize(base + pos);
+                if (sz == 0) break;
+                logical += uint64_t(gh::raid::pendElemLogical(base + pos));
+                ++elems;
+                pos += sz;
+            }
+            eng.pendLiveElements[s] = elems;
+            eng.pendLiveLogical[s] = logical;
+            eng.fmt2SeenAccepted[s] = 0;
+            eng.fmt2SeenElements[s] = 0;
+        }
+        eng.pendFormat = 2;
+        eng.fmt2.reset();
+    } else {
+        // Downgrade: flush any buffered span as literals first (there is
+        // normally none between pump calls), then pin format 1. Elements
+        // already emitted stay in the queue — callers must negotiate at
+        // open, before feeding (spec §8).
+        eng.fmt2.flushAllLiteral(eng.notePend[0], eng.notePend[1]);
+        gh::raid::foldFmt2(eng);
+        eng.fmt2.reset();
+        for (int s = 0; s < 2; ++s) {
+            eng.pendLiveLogical[s] = 0;
+            eng.pendLiveElements[s] = 0;
+            eng.fmt2SeenAccepted[s] = 0;
+            eng.fmt2SeenElements[s] = 0;
+        }
+        eng.pendFormat = 1;
+    }
+    return 0;
+}
+
+const double* gh_engine_pend_ptr2(void* engine, int32_t side) {
+    return gh_engine_pend_data(engine, side);
+}
+
+int32_t gh_engine_pend_elems(void* engine, int32_t side) {
+    return gh_engine_pend_count(engine, side);
+}
+
+double gh_engine_pend_elem_time(const double* p) {
+    if (!p) return 0;
+    return gh::raid::pendElemTime(p);
+}
+
+double gh_engine_pend_elem_size(const double* p) {
+    if (!p) return 0;
+    return double(gh::raid::pendElemSize(p));
+}
+
+void gh_engine_pend_consume_elems(void* engine, int32_t side,
+                                  int32_t elemCount) {
+    // On format 2 this is identical to gh_engine_pend_consume (which
+    // already counts elements); on format 1 elements == records.
+    gh_engine_pend_consume(engine, side, elemCount);
+}
+
+double gh_engine_pend_logical_count(void* engine, int32_t side) {
+    if (!engine || side < 0 || side > 1) return 0;
+    auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
+    if (eng.pendFormat == 2)
+        return double(eng.pendLiveLogical[side]);
+    return double(gh::raid::notePendCount(eng, side));
+}
+
 int32_t gh_engine_pend_expire(void* engine, int32_t side,
                               double songStartMs, double hitWindowStartMs,
                               GhPendExpire* out) {
     if (!engine || side < 0 || side > 1) return 0;
     if (out) *out = GhPendExpire{};
     auto& eng = *static_cast<gh::raid::AbiEngine*>(engine);
+    if (eng.pendFormat == 2)
+        return gh::raid::pendExpireFmt2(eng, side, songStartMs,
+                                        hitWindowStartMs, out);
     std::vector<double>& v = eng.notePend[side];
     const size_t pos = eng.notePendPos[side];
     const size_t n = (v.size() - pos) / 5;
@@ -786,7 +1280,12 @@ void gh_engine_pend_clear(void* engine) {
         eng.notePend[s].clear();
         eng.notePendScratch[s].clear();
         eng.notePendPos[s] = 0;
+        eng.pendLiveLogical[s] = 0;
+        eng.pendLiveElements[s] = 0;
+        eng.fmt2SeenAccepted[s] = 0;
+        eng.fmt2SeenElements[s] = 0;
     }
+    eng.fmt2.reset();
 }
 
 int32_t gh_engine_seek(void* engine, double tMs) {
@@ -812,7 +1311,12 @@ int32_t gh_engine_seek(void* engine, double tMs) {
         eng.notePend[s].clear();
         eng.notePendScratch[s].clear();
         eng.notePendPos[s] = 0;
+        eng.pendLiveLogical[s] = 0;
+        eng.pendLiveElements[s] = 0;
+        eng.fmt2SeenAccepted[s] = 0;
+        eng.fmt2SeenElements[s] = 0;
     }
+    eng.fmt2.reset();
     eng.stream->resetPrefetch();
     return 0;
 }

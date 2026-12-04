@@ -78,6 +78,41 @@ extern class RaidEngine
 	@:native("rs_pend_consume")
 	public static function pendConsume(side:Int, count:Int):Void;
 
+	/**
+	 * Pend stream format: 1 = literal 5-double records, 2 = tagged element
+	 * stream (RUN_DESCRIPTOR_ABI.md v2). On format 2 `pendCount`/`pendConsume`
+	 * count ELEMENTS — a BLOCK descriptor can carry thousands of notes.
+	 */
+	@:native("rs_pend_format")
+	public static function pendFormat():Int;
+
+	/** Element count of `side`'s pend queue (records on format 1). */
+	@:native("rs_pend_elems")
+	public static function pendElems(side:Int):Int;
+
+	/**
+	 * First-note time (ms) of the element at double-offset `off` in the
+	 * pend buffer from [[pendPtr]]. Pair with [[pendElemSize]].
+	 */
+	@:native("rs_pend_elem_time")
+	public static function pendElemTime(base:cpp.Pointer<Float>, off:Int):Float;
+
+	/** Element size in doubles at offset `off` (0 = corrupt element). */
+	@:native("rs_pend_elem_size")
+	public static function pendElemSize(base:cpp.Pointer<Float>, off:Int):Float;
+
+	/** Drops `count` elements from the front of `side`'s pend queue. */
+	@:native("rs_pend_consume_elems")
+	public static function pendConsumeElems(side:Int, count:Int):Void;
+
+	/**
+	 * Physical-note debt of `side`'s pend queue (sum of descriptor note
+	 * counts, stack multiplicity NOT applied) — the cap-check unit on
+	 * format 2. Equals `pendCount` on format 1.
+	 */
+	@:native("rs_pend_logical_count")
+	public static function pendLogicalCount(side:Int):Float;
+
 	/** Empties both sides' pend queues (seek/reset). */
 	@:native("rs_pend_clear")
 	public static function pendClear():Void;

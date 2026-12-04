@@ -7,6 +7,9 @@ import funkin.play.notes.Strumline;
 import funkin.util.Constants;
 import flixel.FlxG;
 
+/** Per-note callback for format-2 element expansion (see forEachGroupNote). */
+typedef ElementNoteCb = Float->Int->Float->Int->Float->Void;
+
 /**
  * Data-driven judgement tracker for `.raid` charts (Phase 7).
  *
@@ -46,6 +49,13 @@ class RaidNoteJudge
 	var pstack:Array<Int> = [];
 	/** Engine event uid per record — always set. */
 	var puid:Array<Float> = [];
+	/**
+	 * Format-2 run records (see `addRunRaw`): aggregate stack sum and
+	 * logical note count for descriptor-expanded groups. Both stay 0 for
+	 * ordinary per-note records — `pnEvents[i] > 0` marks a run record.
+	 */
+	var pstackSum:Array<Float> = [];
+	var pnEvents:Array<Int> = [];
 	/** Parallel sprite refs — null until the note is judged/materialized. */
 	var sprites:Array<Null<NoteSprite>> = [];
 	/** Compare-mode: record already outcome-checked (count once). */
@@ -128,6 +138,8 @@ class RaidNoteJudge
 		pdata.resize(0);
 		pstack.resize(0);
 		puid.resize(0);
+		pstackSum.resize(0);
+		pnEvents.resize(0);
 		sprites.resize(0);
 		checked.resize(0);
 		head = 0;
@@ -157,6 +169,8 @@ class RaidNoteJudge
 		pdata.push(data.data);
 		pstack.push(data.stack);
 		puid.push(data.raidUid);
+		pstackSum.push(0);
+		pnEvents.push(0);
 		sprites.push(sprite ?? null);
 		checked.push(false);
 	}
@@ -174,6 +188,32 @@ class RaidNoteJudge
 		pdata.push(data);
 		pstack.push(stack);
 		puid.push(uid);
+		pstackSum.push(0);
+		pnEvents.push(0);
+		sprites.push(null);
+		checked.push(false);
+	}
+
+	/**
+	 * Record an aggregate run from a format-2 BLOCK descriptor group
+	 * (RUN_DESCRIPTOR_ABI.md §5/§6): `stackSum` is the group's exact
+	 * integer stack sum (§3.1.1), `nEvents` its logical note count, `uid`
+	 * the first note's uid. Stored as ONE record — `batchResolve` folds
+	 * `pstackSum`/`pnEvents` into the run tallies, so outcomes stay
+	 * stack-linear identical to per-note records at ~1/count the memory.
+	 * Never used on the controlled side's may-hit window or in
+	 * compare/strict mode — those expand to per-note `addRaw` instead.
+	 */
+	public function addRunRaw(time:Float, data:Int, lengthMs:Float,
+		stackSum:Float, nEvents:Int, uid:Float):Void
+	{
+		datas.push(null);
+		times.push(time);
+		pdata.push(data);
+		pstack.push(0);
+		puid.push(uid);
+		pstackSum.push(stackSum);
+		pnEvents.push(nEvents);
 		sprites.push(null);
 		checked.push(false);
 	}
@@ -386,6 +426,10 @@ class RaidNoteJudge
 			if (!due) break; // times sorted — nothing later can be due
 			if (sprites[i] == null)
 			{
+				// Run records (format 2) carry no per-note identity —
+				// they only exist when batchResolve is active, but never
+				// materialize one defensively.
+				if (pnEvents[i] > 0) { i++; continue; }
 				if (budget <= 0) break; // resume here next tick
 				materialize(i);
 				budget--;
@@ -439,9 +483,20 @@ class RaidNoteJudge
 				runData = pdata[i];
 				runUid = puid[i];
 			}
-			var s:Int = pstack[i];
-			runStack += s > 0 ? s : 1;
-			runEvents++;
+			var ne:Int = pnEvents[i];
+			if (ne > 0)
+			{
+				// Format-2 run record: pstackSum is already the group's
+				// exact stack sum; pnEvents its logical note count.
+				runStack += pstackSum[i];
+				runEvents += ne;
+			}
+			else
+			{
+				var s:Int = pstack[i];
+				runStack += s > 0 ? s : 1;
+				runEvents++;
+			}
 			i++;
 		}
 		flushRun(isControlled);
@@ -516,6 +571,8 @@ class RaidNoteJudge
 			pdata.splice(0, head);
 			pstack.splice(0, head);
 			puid.splice(0, head);
+			pstackSum.splice(0, head);
+			pnEvents.splice(0, head);
 			sprites.splice(0, head);
 			checked.splice(0, head);
 			head = 0;
@@ -601,6 +658,166 @@ class RaidNoteJudge
 		{
 			lastLogPos = songPosition;
 			trace('RAID-JUDGE-CMP predH=$predHits actH=$actHits predM=$predMisses actM=$actMisses mism=$mismatches');
+		}
+	}
+
+	// ---- format-2 pend element decode (RUN_DESCRIPTOR_ABI.md §3) --------
+	// `pp` is the pend base pointer (RaidEngine.pendPtr), `off` a double
+	// offset into it. All decode is exact integer/Float64 math — expanded
+	// records are bit-identical to format-1 literals.
+
+	/**
+	 * Logical note count of the element at `off` (literals = 1, RUN =
+	 * count, BLOCK = sum of group counts). 0 on a corrupt tag.
+	 */
+	public static function elemLogical(pp:cpp.Pointer<Float>, off:Int):Int
+	{
+		var tag:Float = pp[off];
+		if (tag >= 0) return 1;
+		if (tag == -2.0) return Std.int(pp[off + 3]);
+		if (tag != -1.0) return 0;
+		var G:Int = Std.int(pp[off + 2]);
+		var n:Int = 0;
+		var c:Int = off + 3;
+		for (g in 0...G)
+		{
+			n += Std.int(pp[c + 2]);
+			var excN:Int = Std.int(pp[c + 6]);
+			var segPos:Int = c + 7 + 2 * excN;
+			c = segPos + 1 + 3 * Std.int(pp[segPos]);
+		}
+		return n;
+	}
+
+	/** Offset just past the BLOCK group starting at `gc`. */
+	public static function groupEnd(pp:cpp.Pointer<Float>, gc:Int):Int
+	{
+		var excN:Int = Std.int(pp[gc + 6]);
+		var segPos:Int = gc + 7 + 2 * excN;
+		return segPos + 1 + 3 * Std.int(pp[segPos]);
+	}
+
+	/** First uid of the BLOCK group at `gc` (segment 0 covers index 0). */
+	public static function groupUid0(pp:cpp.Pointer<Float>, gc:Int):Float
+	{
+		var excN:Int = Std.int(pp[gc + 6]);
+		var segPos:Int = gc + 7 + 2 * excN;
+		return pp[segPos + 2];
+	}
+
+	/**
+	 * Exact integer stack sum of the BLOCK group at `gc`
+	 * (§3.1.1): `count*stack0 + step*count*(count-1)/2` plus exception
+	 * deltas `stackValue - base(indexDelta)`. Exact in Float64.
+	 */
+	public static function blockStackSum(pp:cpp.Pointer<Float>, gc:Int):Float
+	{
+		var count:Int = Std.int(pp[gc + 2]);
+		var stack0:Float = pp[gc + 4];
+		var stackStep:Float = pp[gc + 5];
+		var excN:Int = Std.int(pp[gc + 6]);
+		var sum:Float = count * stack0 +
+			stackStep * count * (count - 1) / 2;
+		var excs:Int = gc + 7;
+		for (k in 0...excN)
+		{
+			var idx:Int = Std.int(pp[excs + k * 2]);
+			var val:Float = pp[excs + k * 2 + 1];
+			sum += val - (stack0 + idx * stackStep);
+		}
+		return sum;
+	}
+
+	/**
+	 * Expand one BLOCK group to per-note records via `cb`, in index order.
+	 * Stack modes CONST/ARITH/EXC and uid segments are decoded per §3.1 —
+	 * output is bit-identical to the equivalent format-1 literals.
+	 */
+	public static function forEachGroupNote(pp:cpp.Pointer<Float>, gc:Int,
+		gEnd:Int, t:Float, cb:ElementNoteCb):Void
+	{
+		var data:Int = Std.int(pp[gc]);
+		var lengthMs:Float = pp[gc + 1];
+		var count:Int = Std.int(pp[gc + 2]);
+		var stack0:Float = pp[gc + 4];
+		var stackStep:Float = pp[gc + 5];
+		var excN:Int = Std.int(pp[gc + 6]);
+		var segPos:Int = gc + 7 + 2 * excN;
+		var segs:Int = segPos + 1;
+		var segN:Int = Std.int(pp[segPos]);
+		var excs:Int = gc + 7;
+		var excIdx:Int = 0;
+		var segIdx:Int = 0;
+		var segStart:Float = pp[segs];
+		var segUid:Float = pp[segs + 1];
+		var segStep:Float = pp[segs + 2];
+		var nextStart:Float = segN > 1 ? pp[segs + 3] : 1e30;
+		for (i in 0...count)
+		{
+			var stack:Float = stack0 + i * stackStep;
+			while (excIdx < excN)
+			{
+				var eidx:Int = Std.int(pp[excs + excIdx * 2]);
+				if (eidx > i) break;
+				if (eidx == i) stack = pp[excs + excIdx * 2 + 1];
+				excIdx++;
+			}
+			while (i >= nextStart && segIdx + 1 < segN)
+			{
+				segIdx++;
+				segs += 3;
+				segStart = pp[segs];
+				segUid = pp[segs + 1];
+				segStep = pp[segs + 2];
+				nextStart = segIdx + 1 < segN ? pp[segs + 3] : 1e30;
+			}
+			cb(t, data, lengthMs, Std.int(stack),
+				segUid + (i - segStart) * segStep);
+		}
+	}
+
+	/**
+	 * Expand a whole format-2 element at `off` to per-note callbacks.
+	 * Literals pass through; BLOCK iterates groups; RUN expands its
+	 * arithmetic progression (the C++ emitter never produces RUN today —
+	 * this path is defensive). `sz` is the element size from
+	 * RaidEngine.pendElemSize. RUN notes past the caller's render window
+	 * are still delivered — the element cannot be partially consumed.
+	 */
+	public static function forEachElementNote(pp:cpp.Pointer<Float>, off:Int,
+		sz:Int, cb:ElementNoteCb):Void
+	{
+		var tag:Float = pp[off];
+		if (tag >= 0)
+		{
+			cb(pp[off], Std.int(pp[off + 1]), pp[off + 2],
+				Std.int(pp[off + 3]), pp[off + 4]);
+			return;
+		}
+		if (tag == -2.0)
+		{
+			var t0:Float = pp[off + 1];
+			var dt:Float = pp[off + 2];
+			var count:Int = Std.int(pp[off + 3]);
+			var data:Int = Std.int(pp[off + 4]);
+			var len:Float = pp[off + 5];
+			var s0:Float = pp[off + 6];
+			var ss:Float = pp[off + 7];
+			var u0:Float = pp[off + 8];
+			var us:Float = pp[off + 9];
+			for (i in 0...count)
+				cb(t0 + i * dt, data, len, Std.int(s0 + i * ss), u0 + i * us);
+			return;
+		}
+		if (tag != -1.0) return;
+		var t:Float = pp[off + 1];
+		var G:Int = Std.int(pp[off + 2]);
+		var gc:Int = off + 3;
+		for (g in 0...G)
+		{
+			var gEnd:Int = groupEnd(pp, gc);
+			forEachGroupNote(pp, gc, gEnd, t, cb);
+			gc = gEnd;
 		}
 	}
 }

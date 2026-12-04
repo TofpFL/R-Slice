@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <vector>
 #include "engine_abi.h"
+#include "pendwalk.h"
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::printf("usage: pendexpire_check <file.raid>\n"); return 2; }
@@ -51,17 +53,32 @@ int main(int argc, char** argv) {
             // head of remaining queue must be >= hitWindowStart
             const double* d = gh_engine_pend_data(eng, side);
             int32_t n = gh_engine_pend_count(eng, side);
-            if (n > 0 && d[0] < now - hitWin - 1e-6) {
+            if (n > 0 && gh_engine_pend_elem_time(d) < now - hitWin - 1e-6) {
                 headOk = false;
-                std::printf("FAIL head side%d t=%.1f cutoff=%.1f\n", side, d[0], now - hitWin);
+                std::printf("FAIL head side%d t=%.1f cutoff=%.1f\n",
+                            side, gh_engine_pend_elem_time(d), now - hitWin);
             }
-            // Deliver only records with t <= now-50 — a drain running 200ms
-            // behind the hit edge, so the [.., now-160) band expires first.
+            // Deliver only elements whose first-note time <= now-200 — a
+            // drain running 200ms behind the hit edge, so the
+            // [.., now-160) band expires first. BLOCK is atomic; a RUN
+            // straddling the cutoff delivers its tail early (stack
+            // accounting still reconciles — nothing is dropped).
             int32_t take = 0;
-            while (take < n && d[take * 5] <= now - 200.0) ++take;
-            for (int32_t i = 0; i < take; ++i) {
-                deliveredStack[side] += d[i * 5 + 3];
-                ++delivN[side];
+            size_t pos = 0;
+            std::vector<double> exp;
+            while (take < n) {
+                const double* e = d + pos;
+                const double sz = gh_engine_pend_elem_size(e);
+                if (sz <= 0.0) break;
+                if (gh_engine_pend_elem_time(e) > now - 200.0) break;
+                pos += size_t(sz);
+                ++take;
+                exp.clear();
+                pendwalk::expandElem(e, exp);
+                for (size_t k = 0; k + 4 < exp.size(); k += 5) {
+                    deliveredStack[side] += exp[k + 3];
+                    ++delivN[side];
+                }
             }
             gh_engine_pend_consume(eng, side, take);
         }
@@ -77,9 +94,19 @@ int main(int argc, char** argv) {
             judgedN[side] += uint64_t(e.judgedCount);
             const double* d = gh_engine_pend_data(eng, side);
             int32_t n = gh_engine_pend_count(eng, side);
+            std::vector<double> exp;
+            size_t pos = 0;
             for (int32_t i = 0; i < n; ++i) {
-                deliveredStack[side] += d[i * 5 + 3];
-                ++delivN[side];
+                const double* e = d + pos;
+                const double sz = gh_engine_pend_elem_size(e);
+                if (sz <= 0.0) break;
+                pos += size_t(sz);
+                exp.clear();
+                pendwalk::expandElem(e, exp);
+                for (size_t k = 0; k + 4 < exp.size(); k += 5) {
+                    deliveredStack[side] += exp[k + 3];
+                    ++delivN[side];
+                }
             }
             if (n) any = true;
             gh_engine_pend_consume(eng, side, n);

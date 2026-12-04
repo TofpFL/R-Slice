@@ -76,12 +76,13 @@ public:
 
     // pumpPacked() variant emitting final per-side 5-double pend records
     // straight into the caller's note queues (see Reader::rangeWindowPackedNotes).
+    // `fmt2` non-null switches emission to format-2 pend elements.
     bool pumpPackedNotes(int64_t startUs, int64_t endUs,
                          std::vector<double>& out0, std::vector<double>& out1,
                          size_t room0, size_t room1, uint64_t minIndex,
                          uint64_t& lastIndex, int64_t& lastTimeUs,
                          bool& completed, uint64_t& stackSum,
-                         std::string& err);
+                         PendFmt2* fmt2, std::string& err);
 
     // Warms the chunks overlapping [startUs, endUs) on worker threads so a
     // later pump() hits the LRU cache. Futures are reaped incrementally on

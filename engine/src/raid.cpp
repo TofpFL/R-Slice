@@ -3039,6 +3039,302 @@ struct DecodeGuard {
 
 }  // namespace
 
+// ------------------------------------------------------ PendFmt2 ---------
+// Format-2 pend element emitter — see raid.hpp / RUN_DESCRIPTOR_ABI.md v2.
+// Buffers one timestamp span per side, classifies its (data,lengthMs)
+// groups, and emits either literal records or one BLOCK element per span.
+
+void PendFmt2::reset() {
+    for (int s = 0; s < 2; ++s) {
+        Side& S = sides[s];
+        S.spanOpen = false;
+        S.curTimeUs = 0;
+        S.rec.clear();
+        S.groups.clear();
+        S.ord.clear();
+        S.gmap.clear();
+        S.callAccepted = 0;
+        S.acceptedTotal = 0;
+        S.elementsTotal = 0;
+        S.callFull = false;
+    }
+    encs.clear();
+    encExc.clear();
+    encSeg.clear();
+    stackTouched.clear();
+    stackCnt.clear();
+}
+
+void PendFmt2::beginCall() {
+    for (int s = 0; s < 2; ++s) {
+        sides[s].callAccepted = 0;
+        sides[s].callFull = false;
+    }
+}
+
+int PendFmt2::add(int sideIdx, int64_t timeUs, double data,
+                  double lengthMs, double stack, double uid, size_t room,
+                  std::vector<double>& out) {
+    Side& S = sides[sideIdx];
+    if (S.callFull || S.callAccepted >= room) {
+        S.callFull = true;
+        return 1;
+    }
+    if (S.spanOpen && timeUs != S.curTimeUs)
+        flushSide(sideIdx, out, false);
+    if (!S.spanOpen) {
+        S.spanOpen = true;
+        S.curTimeUs = timeUs;
+        S.rec.clear();
+        S.groups.clear();
+        S.gmap.clear();
+        S.ord.clear();
+    }
+    const size_t old = S.rec.size();
+    S.rec.resize(old + 5);
+    double* r = S.rec.data() + old;
+    r[0] = double(timeUs) * 0.001;
+    r[1] = data;
+    r[2] = lengthMs;
+    r[3] = stack;
+    r[4] = uid;
+    ++S.callAccepted;
+    ++S.acceptedTotal;
+    return 0;
+}
+
+void PendFmt2::flushAll(std::vector<double>& out0,
+                        std::vector<double>& out1) {
+    flushSide(0, out0, false);
+    flushSide(1, out1, false);
+}
+
+void PendFmt2::flushAllLiteral(std::vector<double>& out0,
+                               std::vector<double>& out1) {
+    flushSide(0, out0, true);
+    flushSide(1, out1, true);
+}
+
+// Classify one (data,lengthMs) group's stack + uid series into an
+// EncGroup. Returns false when the group cannot be encoded — the whole
+// span then falls back to literals (spec V7: never partial).
+bool PendFmt2::classifyGroup(const Side& S, const Group& g, EncGroup& e) {
+    const size_t n = g.pos.size();
+    const double* rec = S.rec.data();
+    auto st = [&](size_t i) -> double { return rec[g.pos[i] * 5 + 3]; };
+    auto uid = [&](size_t i) -> double { return rec[g.pos[i] * 5 + 4]; };
+
+    e.excCount = 0;
+    e.excOff = 0;
+    e.segCount = 0;
+    e.segOff = 0;
+    e.stackStep = 0;
+
+    // Stack mode: CONST -> ARITH -> EXC (dominant const + sparse overrides).
+    // All comparisons are exact — stacks are integer-valued doubles.
+    const long long v0 = std::llround(st(0));
+    bool allEqual = true;
+    for (size_t i = 1; i < n; ++i) {
+        if (std::llround(st(i)) != v0) { allEqual = false; break; }
+    }
+    if (allEqual) {
+        e.stackMode = 1;
+        e.stack0 = double(v0);
+    } else {
+        bool arith = n >= 2;
+        const long long s0 = v0;
+        long long step = 0;
+        if (arith) {
+            step = std::llround(st(1)) - s0;
+            for (size_t i = 2; i < n; ++i) {
+                if (std::llround(st(i)) != s0 + (long long)i * step) {
+                    arith = false;
+                    break;
+                }
+            }
+        }
+        if (arith) {
+            e.stackMode = 2;
+            e.stack0 = double(s0);
+            e.stackStep = double(step);
+        } else {
+            // EXC: dominant constant base + sparse absolute overrides,
+            // excCount <= max(4, count/8) (spec §3.1.1 sparsity bound).
+            stackTouched.clear();
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t v = uint32_t(std::llround(st(i)));
+                if (stackCnt[v] == 0) stackTouched.push_back(v);
+                ++stackCnt[v];
+            }
+            uint32_t best = stackTouched[0];
+            uint32_t bestN = 0;
+            for (uint32_t v : stackTouched) {
+                if (stackCnt[v] > bestN) { bestN = stackCnt[v]; best = v; }
+            }
+            for (uint32_t v : stackTouched) stackCnt[v] = 0;
+            const size_t dev = n - size_t(bestN);
+            if (dev > std::max<size_t>(4, n / 8)) return false;
+            e.stackMode = 3;
+            e.stack0 = double(best);
+            const uint32_t excOff = uint32_t(encExc.size());
+            for (size_t i = 0; i < n; ++i) {
+                const double sv = st(i);
+                if (sv != double(best)) {
+                    encExc.push_back(double(i));
+                    encExc.push_back(sv);
+                }
+            }
+            e.excCount = uint32_t((encExc.size() - excOff) / 2);
+            e.excOff = excOff;
+        }
+    }
+
+    // UID piecewise-arithmetic segments, absolute re-anchor per segment
+    // (absorbs global-index jumps). First segment must start at 0.
+    const uint32_t segOff = uint32_t(encSeg.size());
+    if (n == 1) {
+        encSeg.push_back(uid(0));
+        encSeg.push_back(uid(0));
+        encSeg.push_back(0.0);
+        e.segCount = 1;
+    } else {
+        size_t start = 0;
+        double step = uid(1) - uid(0);
+        for (size_t i = 2; i < n; ++i) {
+            const double expect = uid(start) + double(i - start) * step;
+            if (uid(i) != expect) {
+                // Close [start, i-1); the new segment re-anchors at i-1 —
+                // the last index that satisfied the old expectation — so
+                // it has two points defining its own step.
+                encSeg.push_back(double(start));
+                encSeg.push_back(uid(start));
+                encSeg.push_back(step);
+                start = i - 1;
+                step = uid(i) - uid(i - 1);
+            }
+        }
+        encSeg.push_back(double(start));
+        encSeg.push_back(uid(start));
+        encSeg.push_back(step);
+        e.segCount = uint32_t((encSeg.size() - segOff) / 3);
+    }
+    e.segOff = segOff;
+    return e.segCount <= 8;
+}
+
+void PendFmt2::flushSide(int si, std::vector<double>& out,
+                         bool literalOnly) {
+    Side& S = sides[si];
+    const size_t n = S.rec.size() / 5;
+    if (n == 0) {
+        S.spanOpen = false;
+        S.curTimeUs = 0;
+        return;
+    }
+    if (stackCnt.empty()) stackCnt.assign(65536, 0);
+
+    // Group records by (data,lengthMs) — exact double equality.
+    S.groups.clear();
+    S.gmap.clear();
+    S.ord.clear();
+    encs.clear();
+    encExc.clear();
+    encSeg.clear();
+    for (size_t i = 0; i < n; ++i) {
+        const double* r = S.rec.data() + i * 5;
+        const Key k{r[1], r[2]};
+        auto it = S.gmap.find(k);
+        uint32_t gi;
+        if (it == S.gmap.end()) {
+            gi = uint32_t(S.groups.size());
+            S.gmap.emplace(k, gi);
+            Group g;
+            g.data = k.data;
+            g.lengthMs = k.lengthMs;
+            S.groups.push_back(std::move(g));
+        } else {
+            gi = it->second;
+        }
+        S.groups[gi].pos.push_back(uint32_t(i));
+    }
+    // Deterministic emission order: ascending (data,lengthMs).
+    S.ord.resize(S.groups.size());
+    for (uint32_t i = 0; i < S.ord.size(); ++i) S.ord[i] = i;
+    std::sort(S.ord.begin(), S.ord.end(), [&](uint32_t a, uint32_t b) {
+        const Group& A = S.groups[a];
+        const Group& B = S.groups[b];
+        return A.data != B.data ? A.data < B.data
+                                : A.lengthMs < B.lengthMs;
+    });
+
+    // Classify every group; the span is all-or-nothing — one ineligible
+    // group means literals for the whole span (spec V7).
+    bool ok = !literalOnly;
+    uint64_t elemDoubles = 3;  // tag + timeMs + G
+    encs.resize(S.groups.size());
+    if (ok) {
+        for (size_t gi = 0; gi < S.groups.size(); ++gi) {
+            if (!classifyGroup(S, S.groups[gi], encs[gi])) {
+                ok = false;
+                break;
+            }
+            const EncGroup& e = encs[gi];
+            elemDoubles += 8 + uint64_t(2) * e.excCount +
+                           uint64_t(3) * e.segCount;
+        }
+        // Byte invariant: emitted doubles must stay under 5 per logical
+        // note (literals are exactly 5), and uid must remain inside f64
+        // integer precision — violation falls back to literals.
+        if (ok && (elemDoubles >= 5 * n ||
+                   S.rec.back() >= 4503599627370496.0)) {
+            ok = false;
+        }
+    }
+
+    if (!ok) {
+        out.reserve(out.size() + n * 5);
+        for (size_t i = 0; i < n; ++i) {
+            const double* r = S.rec.data() + i * 5;
+            const size_t old = out.size();
+            out.resize(old + 5);
+            std::memcpy(out.data() + old, r, 5 * sizeof(double));
+        }
+        S.elementsTotal += n;
+    } else {
+        out.reserve(out.size() + size_t(elemDoubles));
+        out.push_back(-1.0);                    // BLOCK tag
+        out.push_back(S.rec[0]);                // shared timeMs
+        out.push_back(double(S.groups.size()));
+        for (uint32_t oi = 0; oi < S.ord.size(); ++oi) {
+            const uint32_t gi = S.ord[oi];
+            const Group& g = S.groups[gi];
+            const EncGroup& e = encs[gi];
+            out.push_back(g.data);
+            out.push_back(g.lengthMs);
+            out.push_back(double(g.pos.size()));
+            out.push_back(double(e.stackMode));
+            out.push_back(e.stack0);
+            out.push_back(e.stackStep);
+            out.push_back(double(e.excCount));
+            for (uint32_t k = 0; k < e.excCount; ++k) {
+                out.push_back(encExc[e.excOff + 2 * k]);
+                out.push_back(encExc[e.excOff + 2 * k + 1]);
+            }
+            out.push_back(double(e.segCount));
+            for (uint32_t k = 0; k < e.segCount; ++k) {
+                out.push_back(encSeg[e.segOff + 3 * k]);
+                out.push_back(encSeg[e.segOff + 3 * k + 1]);
+                out.push_back(encSeg[e.segOff + 3 * k + 2]);
+            }
+        }
+        S.elementsTotal += 1;
+    }
+
+    S.rec.clear();
+    S.spanOpen = false;
+    S.curTimeUs = 0;
+}
+
 struct Reader::Impl {
     FILE* f_ = nullptr;
     std::string path_;
@@ -3944,7 +4240,7 @@ struct Reader::Impl {
             std::vector<double>& out0, std::vector<double>& out1,
             size_t room0, size_t room1, uint64_t minIndex,
             uint64_t& lastIndex, int64_t& lastTimeUs, uint64_t& stackSum,
-            std::string& err) {
+            PendFmt2* fmt2, std::string& err) {
         if (i >= chunks_.size()) { err = "chunk index out of range"; return -1; }
         const uint64_t base = chunks_[i].firstEvent;
         size_t emitted0 = 0, emitted1 = 0;
@@ -3954,21 +4250,34 @@ struct Reader::Impl {
             const int side = e.side;
             if (lane > 3 || (side != 0 && side != 1)) return 2;
             std::vector<double>& out = side == 1 ? out1 : out0;
-            size_t& emitted = side == 1 ? emitted1 : emitted0;
-            const size_t room = side == 1 ? room1 : room0;
-            if (emitted >= room) return 1;
-            const size_t old = out.size();
-            out.resize(old + 5);
-            double* r = out.data() + old;
-            r[0] = double(e.timeUs) * 0.001;
-            r[1] = double((side == 1 ? 0 : 4) + lane);
-            r[2] = double(e.lengthUs) * 0.001;
-            r[3] = double(e.stack > 1 ? e.stack : 1);
-            r[4] = double(idx);
+            if (fmt2) {
+                // room0/room1 carry the TOTAL per-call logical room;
+                // PendFmt2::add enforces it via callAccepted, which
+                // accumulates across chunks within this call.
+                const size_t room = side == 1 ? room1 : room0;
+                const int rc = fmt2->add(
+                    side, e.timeUs, double((side == 1 ? 0 : 4) + lane),
+                    double(e.lengthUs) * 0.001,
+                    double(e.stack > 1 ? e.stack : 1), double(idx),
+                    room, out);
+                if (rc != 0) return 1;
+            } else {
+                size_t& emitted = side == 1 ? emitted1 : emitted0;
+                const size_t room = side == 1 ? room1 : room0;
+                if (emitted >= room) return 1;
+                const size_t old = out.size();
+                out.resize(old + 5);
+                double* r = out.data() + old;
+                r[0] = double(e.timeUs) * 0.001;
+                r[1] = double((side == 1 ? 0 : 4) + lane);
+                r[2] = double(e.lengthUs) * 0.001;
+                r[3] = double(e.stack > 1 ? e.stack : 1);
+                r[4] = double(idx);
+                ++emitted;
+            }
             stackSum += e.stack ? e.stack : 1;
             lastIndex = idx;
             lastTimeUs = e.timeUs;
-            ++emitted;
             return 0;
         };
         {
@@ -4312,31 +4621,51 @@ bool Reader::rangeWindowPackedNotes(int64_t startUs, int64_t endUs,
                                     size_t room0, size_t room1,
                                     uint64_t minIndex, uint64_t& lastIndex,
                                     int64_t& lastTimeUs, bool& completed,
-                                    uint64_t& stackSum, std::string& err) {
+                                    uint64_t& stackSum, PendFmt2* fmt2,
+                                    std::string& err) {
     if (!impl_) { err = "not open"; return false; }
     Impl& im = *impl_;
     completed = true;
-    if (endUs <= startUs || im.chunks_.empty()) return true;
+    if (endUs <= startUs || im.chunks_.empty()) {
+        if (fmt2) fmt2->flushAll(out0, out1);
+        return true;
+    }
     const auto& chunks = im.chunks_;
     size_t lo = 0, hi = chunks.size();
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
         if (chunks[mid].lastTimeUs >= startUs) hi = mid; else lo = mid + 1;
     }
+    if (fmt2) fmt2->beginCall();
     size_t e0 = 0, e1 = 0;
+    bool failed = false;
     for (size_t i = lo; i < chunks.size() && chunks[i].firstTimeUs < endUs; ++i) {
         const size_t o0 = out0.size(), o1 = out1.size();
+        // Format 2: room0/room1 are the TOTAL per-call logical budget —
+        // PendFmt2::add enforces them via callAccepted, so pass them
+        // unchanged to every chunk. Format 1 keeps per-chunk remainder.
         const int rc = im.rangeWindowPackedNotesChunk(
             i, startUs, endUs, out0, out1,
-            e0 < room0 ? room0 - e0 : 0, e1 < room1 ? room1 - e1 : 0,
-            minIndex, lastIndex, lastTimeUs, stackSum, err);
-        e0 += (out0.size() - o0) / 5;
-        e1 += (out1.size() - o1) / 5;
-        if (rc < 0) return false;
+            fmt2 ? room0 : (e0 < room0 ? room0 - e0 : 0),
+            fmt2 ? room1 : (e1 < room1 ? room1 - e1 : 0),
+            minIndex, lastIndex, lastTimeUs, stackSum, fmt2, err);
+        if (fmt2) {
+            e0 = size_t(fmt2->sides[0].callAccepted);
+            e1 = size_t(fmt2->sides[1].callAccepted);
+        } else {
+            e0 += (out0.size() - o0) / 5;
+            e1 += (out1.size() - o1) / 5;
+        }
+        if (rc < 0) { failed = true; break; }
         if (rc == 1) { completed = false; break; }
         if ((e0 >= room0 && room0 != SIZE_MAX) ||
             (e1 >= room1 && room1 != SIZE_MAX)) { completed = false; break; }
     }
+    // Flush trailing timestamp spans on every exit path — buffered
+    // records are committed debt (acceptedTotal already counted them),
+    // so leaving them unflushed would starve the pend queue.
+    if (fmt2) fmt2->flushAll(out0, out1);
+    if (failed) return false;
     return true;
 }
 

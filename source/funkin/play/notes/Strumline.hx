@@ -610,6 +610,49 @@ class Strumline extends FlxSpriteGroup
   }
 
   /**
+   * One drained pend note from primitives — the literal-record body of
+   * `updateNotes`, shared by format-1 literals and format-2 descriptor
+   * expansion (holds, may-hit window, compare/strict, GL-only groups).
+   * Returns true when the sprite path materialized the note.
+   */
+  function drainPendNote(pt:Float, pData:Int, pLen:Float, pStack:Int, pUid:Float):Bool
+  {
+    // kind is always null for streamed notes (the flat event buffer
+    // carries no noteKind yet), so length==0 is the tap-note test.
+    if (raidJudge != null && !customPositionData && pLen == 0
+      && !raidJudge.compareMode)
+    {
+      raidJudge.addRaw(pt, pData, pStack, pUid);
+      if (raidGLNotes != null && !customPositionData)
+        raidGLNotes.addNoteRaw(pt, pData, null, pUid);
+      return false;
+    }
+
+    var snd:SongNoteData = new SongNoteData(pt, pData, pLen, "");
+    snd.stack = pStack > 0 ? pStack : 1;
+    snd.raidUid = pUid;
+
+    var noteSprite:Null<NoteSprite> = null;
+    if (raidJudge != null && !customPositionData && pLen == 0)
+    {
+      // compareMode: sprite now, record alongside for verification.
+      noteSprite = buildNoteSprite(snd);
+      raidJudge.add(snd, noteSprite);
+    }
+    else
+    {
+      noteSprite = buildNoteSprite(snd);
+      if (noteSprite != null && pLen > 0)
+        noteSprite.holdNoteSprite = buildHoldNoteSprite(snd);
+    }
+
+    if (noteSprite != null) onNoteIncoming.dispatch(noteSprite);
+    if (raidGLNotes != null && !customPositionData)
+      raidGLNotes.addNote(snd, noteSprite);
+    return true;
+  }
+
+  /**
    * Called every frame to update the position and hitbox of each child note.
    */
   public function updateNotes():Void
@@ -653,6 +696,8 @@ class Strumline extends FlxSpriteGroup
     if (raidSide >= 0)
     {
       RaidProf.begin("sdrain");
+      var dbg:Bool = RaidProf.enabled;
+      var pendPre:Int = dbg ? RaidEngine.pendCount(raidSide) : 0;
       // Expired-prefix fast path: records the drain would skip one-by-one
       // (t < songStart || t < hitWindowStart) are dropped natively in one
       // pass. The judged band [songStart, hitWindowStart) is reported to
@@ -670,82 +715,131 @@ class Strumline extends FlxSpriteGroup
           RaidProf.count("sexp", eJudged + Std.int(ex[4]));
         }
       }
-      var pendN:Int = RaidEngine.pendCount(raidSide);
+      else RaidProf.count("sgate", 1);
+      // Element walk (format 1 degenerates to stride-5 literals; format 2
+      // adds BLOCK/RUN descriptors — RUN_DESCRIPTOR_ABI.md §5). Literals
+      // take the per-note path unchanged; BLOCK groups aggregate into
+      // judge run records unless they hold notes, sit in the controlled
+      // side's may-hit window, or need per-note identity (compare mode).
+      var pendN:Int = RaidEngine.pendElems(raidSide);
       raidQHead = -1;
       raidQTail = -1;
       if (pendN > 0)
       {
         var pp = RaidEngine.pendPtr(raidSide);
-        raidQHead = pp[0];
+        raidQHead = RaidEngine.pendElemTime(pp, 0);
         var pi:Int = 0;
+        var off:Int = 0;
         var sdrained:Int = 0;
         var sskipped:Int = 0;
         var smaterialized:Int = 0;
+        var songPos:Float = conductorInUse.songPosition;
+        var mayHit:Bool = isPlayer &&
+          !(PlayState.instance != null && PlayState.instance.isBotPlayMode);
+        var mayLo:Float = songPos - Constants.HIT_WINDOW_MS;
+        var mayHi:Float = songPos + Constants.HIT_WINDOW_MS;
+        // Aggregate delivery requires the batch judge — compare mode and
+        // STRICT keep per-note records (STRICT pins format 1 anyway).
+        var canAgg:Bool = raidJudge != null && !customPositionData &&
+          !raidJudge.compareMode && !RaidNoteJudge.STRICT;
         while (pi < pendN)
         {
-          var pb:Int = pi * 5;
-          var pt:Float = pp[pb];
-          raidQTail = pt;
-          if (pt < songStart || pt < hitWindowStart)
+          var esz:Int = Std.int(RaidEngine.pendElemSize(pp, off));
+          if (esz <= 0) break; // corrupt element — leave queued
+          var et:Float = RaidEngine.pendElemTime(pp, off);
+          raidQTail = et;
+          var tag:Float = pp[off];
+          if (tag == -2.0)
           {
-            // Note is in the past, skip it.
+            // RUN: the emitter never produces these today; expand
+            // per-note so skip/window gating stays exact. The element is
+            // consumed whole — tail notes past the render window land in
+            // the judge early (bounded by the logical cap).
+            RaidNoteJudge.forEachElementNote(pp, off, esz,
+              function(rt, rd, rl, rs, ru) {
+                if (rt < songStart || rt < hitWindowStart) { sskipped++; return; }
+                if (drainPendNote(rt, rd, rl, rs, ru)) smaterialized++;
+              });
             pi++;
-            sskipped++;
+            off += esz;
+            sdrained++;
             continue;
           }
-          if (pt > renderWindowStart) break; // too far ahead to render
-
-          var pLen:Float = pp[pb + 2];
-          var pData:Int = Std.int(pp[pb + 1]);
-          var pStack:Int = Std.int(pp[pb + 3]);
-          var pUid:Float = pp[pb + 4];
-
-        // kind is always null for streamed notes (the flat event buffer
-        // carries no noteKind yet), so length==0 is the tap-note test.
-        if (raidJudge != null && !customPositionData && pLen == 0
-          && !raidJudge.compareMode)
-        {
-          raidJudge.addRaw(pt, pData, pStack, pUid);
-          if (raidGLNotes != null && !customPositionData)
-            raidGLNotes.addNoteRaw(pt, pData, null, pUid);
-        }
-        else
-        {
-          smaterialized++;
-          var snd:SongNoteData = new SongNoteData(pt, pData, pLen, "");
-          snd.stack = pStack > 0 ? pStack : 1;
-          snd.raidUid = pUid;
-
-          var noteSprite:Null<NoteSprite> = null;
-          if (raidJudge != null && !customPositionData && pLen == 0)
+          if (et < songStart || et < hitWindowStart)
           {
-            // compareMode: sprite now, record alongside for verification.
-            noteSprite = buildNoteSprite(snd);
-            raidJudge.add(snd, noteSprite);
+            // Element wholly past due (expire handles this when active;
+            // this covers compare/strict drains). BLOCK is atomic.
+            sskipped += tag == -1.0
+              ? RaidNoteJudge.elemLogical(pp, off) : 1;
+            pi++;
+            off += esz;
+            continue;
           }
-          else
+          if (et > renderWindowStart) break; // too far ahead to render
+          if (tag >= 0.0)
           {
-            noteSprite = buildNoteSprite(snd);
-            if (noteSprite != null && pLen > 0)
-              noteSprite.holdNoteSprite = buildHoldNoteSprite(snd);
+            if (drainPendNote(et, Std.int(pp[off + 1]), pp[off + 2],
+              Std.int(pp[off + 3]), pp[off + 4])) smaterialized++;
+            pi++;
+            off += 5;
+            sdrained++;
+            continue;
           }
-
-          if (noteSprite != null) onNoteIncoming.dispatch(noteSprite);
-          if (raidGLNotes != null && !customPositionData)
-            raidGLNotes.addNote(snd, noteSprite);
+          // BLOCK descriptor: per-group aggregate vs per-note expansion.
+          var gcount:Int = Std.int(pp[off + 2]);
+          var gc:Int = off + 3;
+          for (g in 0...gcount)
+          {
+            var gEnd:Int = RaidNoteJudge.groupEnd(pp, gc);
+            var gLen:Float = pp[gc + 1];
+            var gN:Int = Std.int(pp[gc + 2]);
+            var inMayHit:Bool = mayHit && et >= mayLo && et <= mayHi;
+            if (raidJudge != null && canAgg && gLen == 0 && !inMayHit)
+            {
+              // Tap-note group outside the may-hit window: one aggregate
+              // judge record; GL notes still need per-note expansion.
+              raidJudge.addRunRaw(et, Std.int(pp[gc]), gLen,
+                RaidNoteJudge.blockStackSum(pp, gc), gN,
+                RaidNoteJudge.groupUid0(pp, gc));
+              if (raidGLNotes != null && !customPositionData)
+              {
+                var gl = raidGLNotes;
+                RaidNoteJudge.forEachGroupNote(pp, gc, gEnd, et,
+                  function(gt, gd, gl2, gs, gu) {
+                    gl.addNoteRaw(gt, gd, null, gu);
+                  });
+              }
+            }
+            else
+            {
+              RaidNoteJudge.forEachGroupNote(pp, gc, gEnd, et,
+                function(nt, nd, nl, ns, nu) {
+                  if (drainPendNote(nt, nd, nl, ns, nu)) smaterialized++;
+                });
+            }
+            gc = gEnd;
+          }
+          pi++;
+          off += esz;
+          sdrained++;
         }
-        pi++;
-        sdrained++;
-      }
-      // Consume exactly the drained prefix — notes past the render
-      // window break stay queued for a later frame. The engine compacts
-      // its own storage; there is no Haxe-side prefix to splice.
-      if (pi > 0) RaidEngine.pendConsume(raidSide, pi);
-      RaidProf.count("sdn", sdrained);
-      RaidProf.count("ssk", sskipped);
-      RaidProf.count("smat", smaterialized);
-      RaidProf.end("sdrain");
-      }
+        // Consume exactly the drained prefix — elements past the render
+        // window break stay queued for a later frame.
+        if (pi > 0) RaidEngine.pendConsumeElems(raidSide, pi);
+        RaidProf.count("sdn", sdrained);
+        RaidProf.count("ssk", sskipped);
+        RaidProf.count("smat", smaterialized);
+        if (dbg)
+        {
+          RaidProf.count("spre", pendPre);
+          RaidProf.count("smid", pendN);
+          RaidProf.count("sres", pendN - pi);
+          RaidProf.count("sf", 1);
+          RaidProf.count(pi < pendN ? "sbrk" : "sall");
+          RaidProf.count("srd", Std.int(renderDistanceMs));
+        }
+        RaidProf.end("sdrain");
+        }
     }
     #end
 

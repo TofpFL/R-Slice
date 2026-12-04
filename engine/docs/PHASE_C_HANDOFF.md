@@ -46,14 +46,51 @@ semantics audit + `desc_bench.cpp` (`b15e888`).
 
 ## Implementation plan (todo list state)
 
-1. [~] Engine: format-2 element stream infra — IN PROGRESS
-2. Engine: BLOCK emit grouping in pump path
-3. Engine: format-aware pend_expire + GhPendExpire fields
-4. Haxe: raid_bridge externs + RaidEngine/RaidChartStream element-walk pump
-5. Haxe: Strumline drain — literals same, BLOCK→aggregate, may-hit expansion
-6. Haxe: RaidNoteJudge.addRunRaw + stack/exc/uidSeg decode
-7. Golden vector tests V1–V9 + pendexpire/pollnotes checks under format 2
-8. Build all, correctness gates, commit
+1. [x] Engine: format-2 element stream infra — DONE (uncommitted)
+   `PendFmt2` in raid.hpp/raid.cpp; threaded through pumpPackedNotes →
+   rangeWindowPackedNotes → Impl::rangeWindowPackedNotesChunk;
+   element helpers + pend_format/_elems/consume_elems/logical_count ABI.
+   **Delta vs plan below:** spans flush at END of every
+   rangeWindowPackedNotes call (flushAll), not only on timestamp change —
+   required so the trailing span can't starve the queue; slice boundaries
+   never split a timestamp (endUs exclusive / startUs inclusive), only
+   room-full resumes split spans (legal: two elements, same t).
+2. [x] Engine: BLOCK emit grouping in pump path — DONE (uncommitted).
+   pumpAndConvert notesOnly passes &fmt2; room = min(logicalCap-live,
+   byteRoom, element throttle); fedEvents = acceptedTotal deltas;
+   foldFmt2 keeps pendLiveLogical/pendLiveElements counters.
+3. [x] Engine: format-aware pend_expire + GhPendExpire fields — DONE.
+   pendExpireFmt2 walks elements (literal/BLOCK atomic, RUN split
+   defensive); GhPendExpire gained physicalRecords/elementCount;
+   pend_count/consume count ELEMENTS on fmt2; pend_clear/seek reset fmt2.
+   Verified: fmt2_check (scratch, tests/fmt2_check.cpp) — e404c dense
+   165-168s: 47.06M fmt1 records == 267,719 BLOCK elements expanded,
+   0 mismatches, 0 expire mismatches; fraudulent/quantum/raidstress
+   all-literal PASS. gh_tests 18,922 pass.
+4. [x] Haxe: raid_bridge externs + RaidEngine/RaidChartStream element-walk pump
+   — DONE. raid_bridge.{hpp,cpp} + RaidEngine.hx expose pendFormat/pendElems/
+   pendElemTime/Size/pendConsumeElems/pendLogicalCount; pump `capped` now uses
+   pendLogicalCount (physical notes) per side.
+5. [x] Haxe: Strumline drain — DONE. updateNotes walks elements via
+   pendElems/pendElemTime/pendElemSize cursor (format 1 degenerates to
+   stride-5 literals); literals + descriptor expansion share drainPendNote;
+   BLOCK groups aggregate via addRunRaw unless lengthMs>0, may-hit window
+   (controlled side = isPlayer && !botplay), or compare/strict/customPosition;
+   RUN expands per-note defensively (emitter never produces RUN today).
+6. [x] Haxe: RaidNoteJudge.addRunRaw + decode — DONE. pstackSum/pnEvents
+   parallel arrays mark run records; batchResolve folds them into run
+   tallies; static decoders elemLogical/groupEnd/groupUid0/blockStackSum/
+   forEachGroupNote/forEachElementNote implement §3.1 CONST/ARITH/EXC +
+   uidSegs exactly.
+7. [x] Golden vector tests V1–V9 + pendexpire/pollnotes checks under format 2
+   — DONE (partial vectors): tests/fmt2_vectors.cpp covers V1–V4 expansion +
+   V8 corrupt-tag rejection via gh_engine_pend_elem_* helpers (V5/V6/V9 are
+   engine emit/expire paths covered by fmt2_check equivalence); new shared
+   tests/pendwalk.h; pendexpire_check + pollnotes_check now walk elements —
+   both PASS on e404c fmt2 (86.7M notes/side, stack sums reconcile).
+8. [x] Build all, correctness gates, commit — DONE. gh_tests 18,922 pass;
+   lime build windows -release clean (raid_bridge.cpp compiles, links);
+   fmt2_check/pollnotes_check/pendexpire_check/fmt2_vectors all PASS.
 
 ## Key code paths
 

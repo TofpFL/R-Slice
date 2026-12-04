@@ -107,19 +107,45 @@ int32_t gh_engine_pend_count(void* engine, int32_t side);
 void gh_engine_pend_consume(void* engine, int32_t side, int32_t count);
 void gh_engine_pend_clear(void* engine);
 
+// Pend stream format (RUN_DESCRIPTOR_ABI.md v2): 1 = literal 5-double
+// records (format 1, bit-identical legacy layout), 2 = tagged element
+// stream — literals plus BLOCK descriptors that expand to many notes.
+// RAID engines report 2 by default (RAID_JUDGE_STRICT pins 1); JSON
+// engines always report 1. gh_engine_set_pend_format is the consumer
+// negotiation hook — call it BEFORE feeding; it returns -1 on a bad
+// handle/format or a JSON engine.
+//
+// On format 2, gh_engine_pend_count/pend_consume count ELEMENTS, not
+// logical notes (a BLOCK element can carry thousands). Walk the stream
+// with the element helpers below; gh_engine_pend_logical_count reports
+// the physical-note debt for cap checks.
+int32_t gh_engine_pend_format(void* engine);
+int32_t gh_engine_set_pend_format(void* engine, int32_t fmt);
+
+const double* gh_engine_pend_ptr2(void* engine, int32_t side);
+int32_t      gh_engine_pend_elems(void* engine, int32_t side);
+double       gh_engine_pend_elem_time(const double* p);  // first-note ms
+double       gh_engine_pend_elem_size(const double* p);  // doubles consumed
+void         gh_engine_pend_consume_elems(void* engine, int32_t side,
+                                          int32_t elemCount);
+double       gh_engine_pend_logical_count(void* engine, int32_t side);
+
 // Statistics for the expired prefix dropped by gh_engine_pend_expire.
 // judged* describe records in [songStartMs, hitWindowStartMs) — the band
 // the strumline would have skipped as past-due; the host applies aggregate
 // miss/auto-hit accounting for them. silentCount records below
 // songStartMs are dropped unjudged (pre-start notes, same as sprites).
 typedef struct GhPendExpire {
-    double judgedCount;     // physical records in the judged band
+    double judgedCount;     // logical notes in the judged band
     double stackSum;        // stack-weighted sum of judged records
     double firstTimeMs;     // timeMs of first judged record
     double lastTimeMs;      // timeMs of last judged record
     double silentCount;     // pre-start records dropped unjudged
     double firstData;       // data int of first judged record
     double firstUid;        // event id of first judged record
+    double physicalRecords; // literal-equivalent notes dropped (fmt2;
+                            // equals judgedCount+silentCount on fmt1)
+    double elementCount;    // pend elements dropped (fmt2; == records fmt1)
 } GhPendExpire;
 
 // Drops the expired prefix of `side`'s pend queue in one native pass —

@@ -144,8 +144,11 @@ class RaidChartStream
 		// dropped — events are simply delivered later, in order, as the
 		// strumlines consume. On extreme charts this degrades to
 		// just-in-time delivery instead of an OOM.
-		var capped:Bool = player.raidPendingCount() >= getNoteCap() ||
-			opponent.raidPendingCount() >= getNoteCap();
+		// Format 2: pendCount counts elements (a BLOCK descriptor can hold
+		// thousands of notes), so the cap check uses the physical-note
+		// debt — identical to record count on format 1.
+		var capped:Bool = RaidEngine.pendLogicalCount(0) >= getNoteCap() ||
+			RaidEngine.pendLogicalCount(1) >= getNoteCap();
 
 		// The native side buffers converted events internally; a dense
 		// burst can exceed one poll's pump slice, so poll until empty

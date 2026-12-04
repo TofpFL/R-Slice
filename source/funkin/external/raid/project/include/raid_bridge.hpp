@@ -38,6 +38,19 @@ int           rs_pend_count(int side);
 void          rs_pend_consume(int side, int count);
 void          rs_pend_clear();
 
+// Pend stream format (RUN_DESCRIPTOR_ABI.md v2): 1 = literal 5-double
+// records, 2 = tagged element stream (literals + BLOCK/RUN descriptors).
+// On format 2 rs_pend_count counts ELEMENTS; walk with the helpers below.
+// rs_pend_elem_time/size take the pend base pointer plus a DOUBLE offset
+// to the element start and return first-note ms / element size in doubles.
+int    rs_pend_format();
+int    rs_pend_elems(int side);
+double rs_pend_elem_time(const double* base, int64_t off);
+double rs_pend_elem_size(const double* base, int64_t off);
+void   rs_pend_consume_elems(int side, int count);
+// Physical-note debt for cap checks (sum of descriptor counts).
+double rs_pend_logical_count(int side);
+
 // Drops the expired prefix of `side`'s pend queue natively — the same set
 // the strumline drain would skip record-by-record (t < songStartMs ||
 // t < hitWindowMs). Returns a pointer to 7 doubles:

@@ -69,6 +69,28 @@ void rs_pend_consume(int side, int count) {
 
 void rs_pend_clear() { gh_engine_pend_clear(g_eng); }
 
+// Format-2 element accessors (RUN_DESCRIPTOR_ABI.md v2 §2.1). On format 1
+// every element is a literal record, so the walk degenerates to stride 5.
+int rs_pend_format() { return gh_engine_pend_format(g_eng); }
+
+int rs_pend_elems(int side) { return gh_engine_pend_elems(g_eng, side); }
+
+double rs_pend_elem_time(const double* base, int64_t off) {
+    return gh_engine_pend_elem_time(base ? base + off : nullptr);
+}
+
+double rs_pend_elem_size(const double* base, int64_t off) {
+    return gh_engine_pend_elem_size(base ? base + off : nullptr);
+}
+
+void rs_pend_consume_elems(int side, int count) {
+    gh_engine_pend_consume_elems(g_eng, side, count);
+}
+
+double rs_pend_logical_count(int side) {
+    return gh_engine_pend_logical_count(g_eng, side);
+}
+
 // Drops the expired prefix of `side`'s pend queue natively and returns a
 // pointer to 7 doubles: [judgedCount, stackSum, firstTimeMs, lastTimeMs,
 // silentCount, firstData, firstUid]. judgedCount/stackSum describe the

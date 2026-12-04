@@ -31,6 +31,7 @@
 #pragma once
 
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <future>
@@ -196,6 +197,104 @@ struct PatternRec {
     uint32_t off = 0, len = 0;
 };
 
+// ------------------------------------------- format-2 pend emitter ------
+// RUN_DESCRIPTOR_ABI.md v2: buffers the playable-note stream one
+// timestamp span per side and emits either literal 5-double records
+// ([timeMs, data, lengthMs, stack, uid], tag = timeMs >= 0) or a single
+// BLOCK element (tag -1) per span when every (data,lengthMs) group
+// satisfies the stack/uid encoding preconditions. RUN (tag -2) is
+// reserved and never emitted.
+//
+// Owned by the ABI engine (AbiEngine::fmt2) and threaded through
+// ChartStream::pumpPackedNotes -> Reader::rangeWindowPackedNotes ->
+// Impl::rangeWindowPackedNotesChunk as an optional pointer; nullptr
+// keeps the format-1 literal path bit-identical. Spans never straddle
+// pump calls: rangeWindowPackedNotes flushes both sides' pending spans
+// before returning, so the buffer only ever holds the current call's
+// trailing timestamp group.
+//
+// Cap accounting (see RUN_DESCRIPTOR_ABI.md §7): acceptedTotal counts
+// logical notes committed to the pend stream (buffered or emitted);
+// the engine folds the delta into its live-debt counters after each
+// call. callAccepted bounds accepts within one call against the
+// caller-supplied logical room. elementsTotal counts emitted elements
+// (literal record = 1, BLOCK = 1) for the element budget.
+class PendFmt2 {
+public:
+    struct Group {
+        double data = 0, lengthMs = 0;
+        std::vector<uint32_t> pos;   // record indices within the span
+    };
+    // (data,lengthMs) group key — exact double equality, like the spec.
+    struct Key {
+        double data, lengthMs;
+        bool operator==(const Key& o) const {
+            return data == o.data && lengthMs == o.lengthMs;
+        }
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const {
+            const uint64_t a = std::bit_cast<uint64_t>(k.data);
+            const uint64_t b = std::bit_cast<uint64_t>(k.lengthMs);
+            return std::hash<uint64_t>{}(
+                a * 0x9E3779B97F4A7C15ull +
+                (b ^ 0x517CC1B727220A95ull) * 0xBF58476D1CE4E5B9ull);
+        }
+    };
+    // Per-group classification result, parallel to Side::groups.
+    struct EncGroup {
+        int stackMode = 0;          // 1 CONST, 2 ARITH, 3 EXC
+        double stack0 = 0, stackStep = 0;
+        uint32_t excCount = 0, excOff = 0;   // excOff into encExc (pairs)
+        uint32_t segCount = 0, segOff = 0;   // segOff into encSeg (triples)
+    };
+    struct Side {
+        bool spanOpen = false;      // a timestamp span is being buffered
+        int64_t curTimeUs = 0;      // active span's timestamp
+        std::vector<double> rec;    // flat 5-stride span records
+        std::vector<Group> groups;  // scratch, rebuilt per flush
+        std::vector<uint32_t> ord;  // group emission order (by data,len)
+        std::unordered_map<Key, uint32_t, KeyHash> gmap;
+        // per-call / cumulative accept accounting (logical-note units)
+        uint64_t callAccepted = 0;
+        uint64_t acceptedTotal = 0;
+        uint64_t elementsTotal = 0; // elements appended since reset
+        bool callFull = false;
+    };
+    Side sides[2];
+
+    // Seek/clear: drop buffered spans and zero all counters. Buffered
+    // records are committed debt — callers must clear the pend queues
+    // at the same time (gh_engine_seek/pend_clear do).
+    void reset();
+    // Start a new rangeWindowPackedNotes call: callAccepted = 0.
+    void beginCall();
+    // Buffer one playable record. Returns 0 accepted, 1 room-full
+    // (record NOT consumed — caller stops the walk and resumes at
+    // lastIndex+1). On a timestamp change the previous span is
+    // classified and flushed into `out` first, preserving order.
+    int add(int sideIdx, int64_t timeUs, double data, double lengthMs,
+            double stack, double uid, size_t room,
+            std::vector<double>& out);
+    // Flush both sides' pending spans (end of a pump call). BLOCK when
+    // eligible, literals otherwise — never partial descriptors (V7).
+    void flushAll(std::vector<double>& out0, std::vector<double>& out1);
+    // flushAll variant forcing literals (pend-format downgrade).
+    void flushAllLiteral(std::vector<double>& out0,
+                         std::vector<double>& out1);
+
+private:
+    void flushSide(int s, std::vector<double>& out, bool literalOnly);
+    bool classifyGroup(const Side& S, const Group& g, EncGroup& e);
+
+    // Classification scratch (reused across flushes; cleared per span).
+    std::vector<EncGroup> encs;
+    std::vector<double> encExc;    // (indexDelta, stackValue) pairs
+    std::vector<double> encSeg;    // (startIdx, uidAtStart, step) triples
+    std::vector<uint32_t> stackTouched;
+    std::vector<uint32_t> stackCnt;  // 65536-entry dominant-value counter
+};
+
 // Random-access reader over a .raid file. Only the header and chunk index
 // are resident after open(); meta, patterns and chunks are read on demand.
 // Decoded chunks are kept in a small LRU so sequential playback decodes each
@@ -287,13 +386,19 @@ public:
     // full — `completed` returns false and callers resume at
     // (lastTimeUs, lastIndex + 1) exactly like rangeWindowPacked().
     // `lastTimeUs` receives the last emitted event's timeUs.
+    // `fmt2` (optional): when non-null, records are grouped into
+    // format-2 pend elements (see PendFmt2) instead of literal records;
+    // room0/room1 then bound LOGICAL notes per side per call, enforced
+    // inside PendFmt2::add via callAccepted. Spans are flushed before
+    // return on every path.
     bool rangeWindowPackedNotes(int64_t startUs, int64_t endUs,
                                 std::vector<double>& out0,
                                 std::vector<double>& out1,
                                 size_t room0, size_t room1,
                                 uint64_t minIndex, uint64_t& lastIndex,
                                 int64_t& lastTimeUs, bool& completed,
-                                uint64_t& stackSum, std::string& err);
+                                uint64_t& stackSum, PendFmt2* fmt2,
+                                std::string& err);
 
     // Cumulative decode-work counters (leaf instances, repeats iterated vs
     // arithmetically skipped, ops walked). Snapshot for benchmarking.

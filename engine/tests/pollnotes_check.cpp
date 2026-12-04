@@ -1,12 +1,16 @@
 // Scratch differential check for the notesOnly pump path: drive
 // gh_engine_poll_notes across a whole .raid chart, drain the per-side
-// pend queues, and verify per-side stack sums match gh_engine_note_total
-// and per-side ids/times are monotonic.
+// pend queues (format-aware element walk — literals and BLOCK/RUN
+// descriptors both expand to literal records), and verify per-side stack
+// sums match gh_engine_note_total and per-side times are monotonic.
+// uid is checked monotonic across timestamp boundaries only: BLOCK
+// groups reorder records WITHIN a timestamp (spec §3.1.3).
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
 #include <algorithm>
 #include "engine_abi.h"
+#include "pendwalk.h"
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::printf("usage: pollnotes_check <file.raid>\n"); return 2; }
@@ -18,56 +22,61 @@ int main(int argc, char** argv) {
     gh_engine_info(eng, &info);
     double total[3] = {0, 0, 0};
     for (int s = 0; s < 3; ++s) total[s] = gh_engine_note_total(eng, s);
-    std::printf("note_total: opp=%.0f player=%.0f gf=%.0f\n", total[0], total[1], total[2]);
+    std::printf("note_total: opp=%.0f player=%.0f gf=%.0f fmt=%d\n",
+                total[0], total[1], total[2], gh_engine_pend_format(eng));
 
-    // 60 Hz polling like the game; horizon 2300 ms like Strumline.
     double lastTime[2] = {-1e18, -1e18};
-    double lastId[2] = {-1, -1};
+    double lastIdMax[2] = {-1, -1};
     uint64_t recs[2] = {0, 0};
     double stackSum[2] = {0, 0};
-    double lenMs = 0;
-    {
-        // probe length via poll until no growth — use info? just run 400s max
-        lenMs = 400000.0;
-    }
-    for (double now = 0; now <= lenMs; now += 1000.0 / 60.0) {
-        gh_engine_poll_notes(eng, now, 2300.0);
-        for (int side = 0; side < 2; ++side) {
-            const double* d = gh_engine_pend_data(eng, side);
-            int32_t n = gh_engine_pend_count(eng, side);
-            for (int32_t i = 0; i < n; ++i) {
-                const double* r = d + i * 5;
-                if (r[0] < lastTime[side] - 1e-6) {
-                    std::printf("FAIL side%d time went backwards %.3f < %.3f\n",
-                                side, r[0], lastTime[side]);
-                    return 1;
+    const double lenMs = 400000.0;
+    std::vector<double> exp;
+
+    auto drainSide = [&](int side, bool checkOrder) {
+        const double* d = gh_engine_pend_data(eng, side);
+        const int32_t n = gh_engine_pend_elems(eng, side);
+        size_t pos = 0;
+        for (int32_t i = 0; i < n; ++i) {
+            const double* e = d + pos;
+            const double sz = gh_engine_pend_elem_size(e);
+            if (sz <= 0.0) { std::printf("FAIL bad elem side%d i%d\n", side, i); exit(1); }
+            pos += size_t(sz);
+            exp.clear();
+            pendwalk::expandElem(e, exp);
+            for (size_t k = 0; k + 4 < exp.size(); k += 5) {
+                const double t = exp[k], uid = exp[k + 4];
+                if (checkOrder) {
+                    if (t < lastTime[side] - 1e-6) {
+                        std::printf("FAIL side%d time went backwards %.3f < %.3f\n",
+                                    side, t, lastTime[side]);
+                        exit(1);
+                    }
+                    if (t > lastTime[side] + 1e-6 && uid <= lastIdMax[side]) {
+                        std::printf("FAIL side%d id not increasing %.0f <= %.0f\n",
+                                    side, uid, lastIdMax[side]);
+                        exit(1);
+                    }
+                    if (uid > lastIdMax[side]) lastIdMax[side] = uid;
+                    lastTime[side] = t;
                 }
-                if (r[4] <= lastId[side]) {
-                    std::printf("FAIL side%d id not increasing %.0f <= %.0f\n",
-                                side, r[4], lastId[side]);
-                    return 1;
-                }
-                lastTime[side] = r[0];
-                lastId[side] = r[4];
-                stackSum[side] += r[3];
+                stackSum[side] += exp[k + 3];
                 ++recs[side];
             }
-            gh_engine_pend_consume(eng, side, n);
         }
+        gh_engine_pend_consume_elems(eng, side, n);
+    };
+
+    for (double now = 0; now <= lenMs; now += 1000.0 / 60.0) {
+        gh_engine_poll_notes(eng, now, 2300.0);
+        for (int side = 0; side < 2; ++side) drainSide(side, true);
     }
     // flush tail
     for (int k = 0; k < 100; ++k) {
         gh_engine_poll_notes(eng, lenMs + k, 2300.0);
         bool any = false;
         for (int side = 0; side < 2; ++side) {
-            const double* d = gh_engine_pend_data(eng, side);
-            int32_t n = gh_engine_pend_count(eng, side);
-            for (int32_t i = 0; i < n; ++i) {
-                const double* r = d + i * 5;
-                stackSum[side] += r[3]; ++recs[side];
-            }
-            if (n) any = true;
-            gh_engine_pend_consume(eng, side, n);
+            if (gh_engine_pend_elems(eng, side)) any = true;
+            drainSide(side, false);
         }
         if (!any) break;
     }
