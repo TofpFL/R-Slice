@@ -28,13 +28,15 @@ enum OpKind : uint8_t {
     kInst = 2,      // pattern instance: pid, reps, anchor, pitch/lane delta
     kGroup = 3,     // overlapping instances with absolute clip windows
     kBurst = 4,     // instance repeated on an explicit stride
+    kAffine = 5,    // affine run (v3+, chunk level only): per-field
+                    // constant/arithmetic progressions, absolute times
 };
 
 struct Op {
     uint8_t kind = kLitAbs;
-    // Literal ops: the complete original op encoding (kind byte included),
-    // plus the decoded time range for display/sorting. n is the stored
-    // event count.
+    // Literal/affine ops: the complete original op encoding (kind byte
+    // included), plus the decoded time range for display/sorting. n is the
+    // stored event count.
     std::vector<char> raw;
     uint32_t n = 0;
     int64_t firstUs = 0, lastUs = 0;

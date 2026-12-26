@@ -27,6 +27,7 @@ import funkin.modding.module.ModuleHandler;
 import funkin.data.character.CharacterData.CharacterDataParser;
 import funkin.play.notes.notekind.NoteKindManager;
 import funkin.play.PlayStatePlaylist;
+import funkin.Preferences;
 import funkin.ui.debug.charting.ChartEditorState;
 import funkin.ui.debug.stageeditor.StageEditorState;
 import funkin.ui.RaidSplashState;
@@ -369,6 +370,22 @@ class InitState extends FlxState
     // Don't play transition in when entering the title state.
     FlxTransitionableState.skipNextTransIn = true;
 
+    // Diagnostic autostart: boot straight into a song/level without
+    // menus. RAID_AUTOSTART_LEVEL takes a story level id (e.g. e404c),
+    // RAID_AUTOSTART_SONG a song id; RAID_DIFFICULTY overrides 'normal'.
+    var autoLevel:String = Sys.getEnv("RAID_AUTOSTART_LEVEL");
+    if (autoLevel != null && autoLevel.length > 0)
+    {
+      startLevel(autoLevel, Sys.getEnv("RAID_DIFFICULTY") ?? 'normal');
+      return;
+    }
+    var autoSong:String = Sys.getEnv("RAID_AUTOSTART_SONG");
+    if (autoSong != null && autoSong.length > 0)
+    {
+      startSong(autoSong, Sys.getEnv("RAID_DIFFICULTY") ?? 'normal');
+      return;
+    }
+
     #if SONG
     // -DSONG=bopeebo
     startSong(defineSong(), defineDifficulty());
@@ -584,6 +601,8 @@ class InitState extends FlxState
     LoadingState.loadPlayState({
       targetSong: songData,
       targetDifficulty: difficultyId,
+      botPlayMode: Preferences.botPlay || Sys.getEnv("RAID_BOTPLAY") != null,
+      showcasePerformance: Preferences.showcasePerformance || Sys.getEnv("RAID_SHOWCASE") != null,
     });
   }
 
@@ -626,6 +645,8 @@ class InitState extends FlxState
     LoadingState.loadPlayState({
       targetSong: targetSong,
       targetDifficulty: difficultyId,
+      botPlayMode: Preferences.botPlay || Sys.getEnv("RAID_BOTPLAY") != null,
+      showcasePerformance: Preferences.showcasePerformance || Sys.getEnv("RAID_SHOWCASE") != null,
     });
   }
 

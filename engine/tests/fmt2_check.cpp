@@ -13,78 +13,7 @@
 #include <cmath>
 #include <vector>
 #include "engine_abi.h"
-
-namespace {
-
-// Expand one format-2 element into literal records.
-// rec: [timeMs, data, lengthMs, stack, uid]
-void expandElem(const double* p, std::vector<double>& out) {
-    if (p[0] >= 0.0) {
-        for (int i = 0; i < 5; ++i) out.push_back(p[i]);
-        return;
-    }
-    if (p[0] == -2.0) {  // RUN (never emitted; decode anyway)
-        const double t0 = p[1], dt = p[2], cnt = p[3];
-        const double data = p[4], len = p[5], s0 = p[6], sStep = p[7];
-        const double u0 = p[8], uStep = p[9];
-        for (int64_t i = 0; i < int64_t(cnt); ++i) {
-            out.push_back(t0 + double(i) * dt);
-            out.push_back(data);
-            out.push_back(len);
-            out.push_back(s0 + double(i) * sStep);
-            out.push_back(u0 + double(i) * uStep);
-        }
-        return;
-    }
-    // BLOCK
-    const double t = p[1];
-    const int64_t G = int64_t(p[2]);
-    size_t off = 3;
-    for (int64_t g = 0; g < G; ++g) {
-        const double data = p[off], len = p[off + 1], cnt = p[off + 2];
-        const int64_t mode = int64_t(p[off + 3]);
-        const double s0 = p[off + 4], step = p[off + 5];
-        const int64_t exc = int64_t(p[off + 6]);
-        const size_t segPos = off + 7 + 2 * size_t(exc);
-        const int64_t segs = int64_t(p[segPos]);
-        const int64_t n = int64_t(cnt);
-        std::vector<double> stacks;
-        stacks.resize(size_t(n));
-        for (int64_t i = 0; i < n; ++i)
-            stacks[size_t(i)] = s0 + double(i) * step;
-        for (int64_t k = 0; k < exc; ++k) {
-            const double idx = p[off + 7 + 2 * size_t(k)];
-            const double val = p[off + 7 + 2 * size_t(k) + 1];
-            stacks[size_t(idx)] = val;
-        }
-        (void)mode;
-        // uid segments: find covering segment per record
-        for (int64_t i = 0; i < n; ++i) {
-            // segments stored as (startIdx, uidAtStart, step) triples
-            int64_t j = segs - 1;
-            for (int64_t s = 0; s < segs; ++s) {
-                const double startIdx = p[segPos + 1 + 3 * size_t(s)];
-                if (double(i) >= startIdx &&
-                    (s + 1 == segs ||
-                     double(i) < p[segPos + 1 + 3 * size_t(s + 1)])) {
-                    j = s;
-                    break;
-                }
-            }
-            const double uidAt = p[segPos + 1 + 3 * size_t(j) + 1];
-            const double useg = p[segPos + 1 + 3 * size_t(j) + 2];
-            const double startIdx = p[segPos + 1 + 3 * size_t(j)];
-            out.push_back(t);
-            out.push_back(data);
-            out.push_back(len);
-            out.push_back(stacks[size_t(i)]);
-            out.push_back(uidAt + (double(i) - startIdx) * useg);
-        }
-        off = segPos + 1 + 3 * size_t(segs);
-    }
-}
-
-}  // namespace
+#include "pendwalk.h"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -117,6 +46,7 @@ int main(int argc, char** argv) {
     }
 
     uint64_t recs1 = 0, elems2 = 0, blocks = 0, literals = 0;
+    uint64_t repeats = 0, runs = 0;
     uint64_t mismatches = 0, expireMism = 0;
     std::vector<double> exp2;   // expanded format-2 records for this poll
     std::vector<double> lit1;   // format-1 records for this poll
@@ -142,16 +72,21 @@ int main(int argc, char** argv) {
             for (int32_t i = 0; i < ne; ++i) {
                 const double* e = p2 + pos;
                 const double sz = gh_engine_pend_elem_size(e);
-                if (e[0] == -1.0) ++blocks; else ++literals;
-                expandElem(e, exp2);
+                if (e[0] == -1.0) ++blocks;
+                else if (e[0] == -3.0) ++repeats;
+                else if (e[0] < 0) ++runs;
+                else ++literals;
+                const size_t head = exp2.size();
+                pendwalk::expandElem(e, exp2);
                 pos += size_t(sz);
-                // walk-helper sanity: elem_time must match expansion head
-                if (exp2.size() >= 5 &&
-                    gh_engine_pend_elem_time(e) != exp2[exp2.size() - 5]) {
+                // walk-helper sanity: elem_time must match this
+                // element's FIRST expanded record (REPEAT tails differ)
+                if (exp2.size() > head &&
+                    gh_engine_pend_elem_time(e) != exp2[head]) {
                     ++mismatches;
                     std::printf("FAIL elem_time side%d i%d et=%.3f rec=%.3f\n",
                                 side, i, gh_engine_pend_elem_time(e),
-                                exp2[exp2.size() - 5]);
+                                exp2[head]);
                 }
             }
             elems2 += uint64_t(ne);
@@ -238,9 +173,10 @@ int main(int argc, char** argv) {
         if (!any) break;
     }
 
-    std::printf("fmt1 records=%llu  fmt2 elements=%llu (blocks=%llu lit=%llu)\n",
+    std::printf("fmt1 records=%llu  fmt2 elements=%llu (blocks=%llu lit=%llu rep=%llu run=%llu)\n",
                 (unsigned long long)recs1, (unsigned long long)elems2,
-                (unsigned long long)blocks, (unsigned long long)literals);
+                (unsigned long long)blocks, (unsigned long long)literals,
+                (unsigned long long)repeats, (unsigned long long)runs);
     std::printf("mismatches=%llu expireMismatches=%llu\n",
                 (unsigned long long)mismatches,
                 (unsigned long long)expireMism);

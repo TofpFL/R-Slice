@@ -1129,8 +1129,11 @@ struct NoteRenderer {
     GLuint vao = 0, quadVbo = 0, instVbo = 0, prog = 0, tex = 0;
     int instFloats = 0;      // capacity in floats (multiple of 4)
     std::vector<float> staging;  // mirrors logical instance array
+    int uploadedFloats = 0;  // prefix of staging already resident in instVbo
     // uniforms
     GLint uNow = -1, uPxPerMs = -1, uDirSign = -1;
+    GLint uKillGrace = -1;
+    float killGrace = 180.0f;  // ms past strike time before self-expiry
     GLint uStrum = -1, uScroll = -1;      // vec2 each
     GLint uRow0 = -1, uRow1 = -1;         // vec3 affine rows (view -> device px)
     GLint uVp = -1, uCull = -1;           // vec2 viewport, vec4 view-space cull
@@ -1148,6 +1151,7 @@ layout(location=0) in vec2 aCorner;   // unit quad corner in {-0.5,0.5}
 layout(location=1) in vec2 aUV;
 layout(location=2) in vec4 iInst;     // x=timeMs y=dir z=dead w=pad
 uniform float uNow;
+uniform float uKillGrace;
 uniform float uPxPerMs;
 uniform float uDirSign;
 uniform vec2 uStrum;
@@ -1181,7 +1185,11 @@ void main() {
     float y1 = y0 + A.w * A.y;
 
     vColor = vec4(1.0);
-    if (dead > 0.5 || x1 < uCull.x || x0 > uCull.z || y1 < uCull.y || y0 > uCull.w) {
+    // uNow - t > uKillGrace: notes without a kill flag (aggregate judge
+    // records, density bypass) have no sprite to retire them — self-expire
+    // just past the strumline. Player side uses ~the miss window; auto
+    // sides use ~0 so notes die as they reach the strumline (auto-hit).
+    if (dead > 0.5 || uNow - t > uKillGrace || x1 < uCull.x || x0 > uCull.z || y1 < uCull.y || y0 > uCull.w) {
         gl_Position = vec4(0.0, 0.0, 2.0, 1.0);  // clipped
         vUV = vec2(0.0);
         return;
@@ -1222,6 +1230,7 @@ attribute vec2 aCorner;
 attribute vec2 aUV;
 attribute vec4 iInst;
 uniform float uNow;
+uniform float uKillGrace;
 uniform float uPxPerMs;
 uniform float uDirSign;
 uniform vec2 uStrum;
@@ -1250,7 +1259,8 @@ void main() {
     float x1 = x0 + A.z * A.x;
     float y1 = y0 + A.w * A.y;
     vColor = vec4(1.0);
-    if (dead > 0.5 || x1 < uCull.x || x0 > uCull.z || y1 < uCull.y || y0 > uCull.w) {
+    // Self-expire for sprite-less notes, same as the 330 shader above.
+    if (dead > 0.5 || uNow - t > uKillGrace || x1 < uCull.x || x0 > uCull.z || y1 < uCull.y || y0 > uCull.w) {
         gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
         vUV = vec2(0.0);
         return;
@@ -1327,6 +1337,7 @@ bool noteEnsureInit(NoteRenderer& r) {
     glDeleteShader(vs); glDeleteShader(fs);
 
     r.uNow = glGetUniformLocation(r.prog, "uNow");
+    r.uKillGrace = glGetUniformLocation(r.prog, "uKillGrace");
     r.uPxPerMs = glGetUniformLocation(r.prog, "uPxPerMs");
     r.uDirSign = glGetUniformLocation(r.prog, "uDirSign");
     r.uStrum = glGetUniformLocation(r.prog, "uStrum");
@@ -1382,6 +1393,7 @@ void noteEnsureCapacity(NoteRenderer& r, int floatsNeeded) {
     if (!r.staging.empty())
         glBufferSubData(GL_ARRAY_BUFFER, 0,
                         (GLsizeiptr)r.staging.size() * sizeof(float), r.staging.data());
+    r.uploadedFloats = (int)r.staging.size();
 }
 
 } // namespace
@@ -1414,6 +1426,7 @@ void rs_notes_destroy(int h) {
 void rs_notes_reset(int h) {
     if (h < 0 || h >= 8) return;
     g_notes[h].staging.clear();
+    g_notes[h].uploadedFloats = 0;
     // Texture and dir constants survive reset (same atlas); clearing
     // hasTex here would permanently disable the GL path because the
     // Haxe side only re-uploads when the bitmap object changes.
@@ -1467,10 +1480,9 @@ void rs_notes_add(int h, float time, int dir) {
     r.staging.push_back(0.0f);
     r.staging.push_back(0.0f);
     noteEnsureCapacity(r, (int)r.staging.size());
-    glBindBuffer(GL_ARRAY_BUFFER, r.instVbo);
-    GLsizeiptr off = (GLsizeiptr)(r.staging.size() - 4) * (GLsizeiptr)sizeof(float);
-    glBufferSubData(GL_ARRAY_BUFFER, off, 4 * (GLsizeiptr)sizeof(float),
-                    r.staging.data() + r.staging.size() - 4);
+    // No GL upload here: dense charts add ~1e5 notes/frame and a
+    // glBufferSubData per note stalls the driver. rs_notes_draw flushes
+    // the unuploaded tail once per frame instead.
 }
 
 void rs_notes_kill(int h, int index) {
@@ -1479,25 +1491,33 @@ void rs_notes_kill(int h, int index) {
     size_t fi = (size_t)index * 4 + 2;
     if (fi >= r.staging.size()) return;
     r.staging[fi] = 1.0f;
-    glBindBuffer(GL_ARRAY_BUFFER, r.instVbo);
-    glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)fi * (GLintptr)sizeof(float),
-                    (GLsizeiptr)sizeof(float), &r.staging[fi]);
+    // Only patch the VBO directly when this float is already resident;
+    // unflushed tail entries ride the next batched upload.
+    if ((int)fi < r.uploadedFloats) {
+        glBindBuffer(GL_ARRAY_BUFFER, r.instVbo);
+        glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)fi * (GLintptr)sizeof(float),
+                        (GLsizeiptr)sizeof(float), &r.staging[fi]);
+    }
+}
+
+void rs_notes_setKillGrace(int h, float graceMs) {
+    if (h < 0 || h >= 8 || graceMs < 0.0f) return;
+    g_notes[h].killGrace = graceMs;
 }
 
 void rs_notes_removePrefix(int h, int n) {
     if (h < 0 || h >= 8 || n <= 0) return;
     NoteRenderer& r = g_notes[h];
     size_t nf = (size_t)n * 4;
-    if (nf >= r.staging.size()) { r.staging.clear(); return; }
+    if (nf >= r.staging.size()) { r.staging.clear(); r.uploadedFloats = 0; return; }
     r.staging.erase(r.staging.begin(), r.staging.begin() + nf);
-    // Keep the VBO at full capacity and re-upload contents — shrinking it
-    // to staging.size() would make later glBufferSubData writes fall
+    // The erase shifts every surviving instance, so the whole VBO prefix
+    // is stale — mark everything unuploaded and let the next draw re-upload.
+    // Keep instFloats capacity: shrinking it would make later writes fall
     // outside the buffer while instFloats still claims the old capacity.
+    r.uploadedFloats = 0;
     glBindBuffer(GL_ARRAY_BUFFER, r.instVbo);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)r.instFloats * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
-    if (!r.staging.empty())
-        glBufferSubData(GL_ARRAY_BUFFER, 0,
-                        (GLsizeiptr)r.staging.size() * sizeof(float), r.staging.data());
 }
 
 // Draw one frame. Returns 1 when the batch was submitted, 0 when the
@@ -1519,9 +1539,20 @@ int rs_notes_draw(int h,
     glBindVertexArray(r.vao);
     glBindBuffer(GL_ARRAY_BUFFER, r.instVbo);
 
+    // Flush the staged tail accumulated by rs_notes_add since the last
+    // draw — one upload per frame instead of one per note.
+    if ((int)r.staging.size() > r.uploadedFloats) {
+        GLsizeiptr off = (GLsizeiptr)r.uploadedFloats * (GLsizeiptr)sizeof(float);
+        glBufferSubData(GL_ARRAY_BUFFER, off,
+                        (GLsizeiptr)(r.staging.size() - (size_t)r.uploadedFloats) * sizeof(float),
+                        r.staging.data() + r.uploadedFloats);
+        r.uploadedFloats = (int)r.staging.size();
+    }
+
     if (r.uDir >= 0) glUniform4fv(r.uDir, 16, r.dirData);
 
     glUniform1f(r.uNow, (GLfloat)now);
+    if (r.uKillGrace >= 0) glUniform1f(r.uKillGrace, r.killGrace);
     glUniform1f(r.uPxPerMs, (GLfloat)pxPerMs);
     glUniform1f(r.uDirSign, (GLfloat)dirSign);
     if (r.uStrum >= 0) glUniform2f(r.uStrum, (GLfloat)strumX, (GLfloat)strumY);

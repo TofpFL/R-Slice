@@ -118,6 +118,45 @@ bool parseLiteral(Cur& c, const char* opStart, uint8_t kind, Op& op,
     return true;
 }
 
+// Field bound mirrored from raid.cpp's affine spec validation.
+constexpr int64_t kDocFieldBound = int64_t(1) << 40;
+
+// Parses one affine op (kind byte already consumed). Fills raw, n, and the
+// absolute time range. Layout mirrors raid.cpp: u32 count + 7 field specs of
+// {u8 mode, zig base, zig step (arith only)}; mode 0 = const, 1 = arith.
+bool parseAffine(Cur& c, const char* opStart, Op& op, std::string& err) {
+    op.kind = kAffine;
+    op.n = uint32_t(c.u32());
+    if (!c.ok || op.n == 0 || op.n > (1u << 24)) { err = "bad affine count"; return false; }
+    int64_t t0 = 0, d = 0;
+    for (int f = 0; f < 7; ++f) {
+        const uint8_t mode = c.u8();
+        const int64_t base = c.zig();
+        int64_t step = 0;
+        if (mode == 1) step = c.zig();
+        else if (mode != 0) { err = "bad affine field mode"; return false; }
+        if (!c.ok) { err = "truncated affine op"; return false; }
+        if (base < -kDocFieldBound || base > kDocFieldBound ||
+            step < -kDocFieldBound || step > kDocFieldBound) {
+            err = "affine field out of range";
+            return false;
+        }
+        if (f == 0) { t0 = base; d = step; }
+    }
+    if (d < 0) { err = "affine time step negative"; return false; }
+    // lastUs = t0 + (n-1)*d; compute the product in u64 (fits: |d| <= 2^40,
+    // n-1 <= 2^24) and reject when the true sum leaves int64.
+    const uint64_t prod = uint64_t(op.n - 1) * uint64_t(d);
+    const uint64_t bound = t0 >= 0 ? uint64_t(INT64_MAX - t0)
+                                  : uint64_t(INT64_MAX) + uint64_t(-t0);
+    if (prod > bound) { err = "affine time range overflow"; return false; }
+    op.firstUs = t0;
+    op.lastUs = int64_t(uint64_t(t0) + prod);
+    op.raw.assign(opStart, c.p);
+    op.startUs = t0;
+    return true;
+}
+
 // Parses `count` ops from `p` (which points at the u32 opCount field).
 // Trailing bytes after the last op are ignored (chunk payloads end with a
 // u64 expanded-count trailer).
@@ -134,6 +173,8 @@ bool parseOps(const char* p, size_t len, std::vector<Op>& ops, std::string& err)
         Op op;
         if (kind == kLitAbs || kind == kLitRel) {
             if (!parseLiteral(c, opStart, kind, op, err)) return false;
+        } else if (kind == kAffine) {
+            if (!parseAffine(c, opStart, op, err)) return false;
         } else if (kind == kInst || kind == kBurst) {
             op.kind = kind;
             op.patternId = uint32_t(c.u32());
@@ -178,7 +219,7 @@ bool parseOps(const char* p, size_t len, std::vector<Op>& ops, std::string& err)
 
 bool Doc::serializeOp(const Op& op, std::vector<char>& out) {
     out.clear();
-    if (op.kind == kLitAbs || op.kind == kLitRel) {
+    if (op.kind == kLitAbs || op.kind == kLitRel || op.kind == kAffine) {
         out = op.raw;
         return !out.empty();
     }
@@ -211,7 +252,8 @@ bool Doc::serializeOp(const Op& op, std::vector<char>& out) {
 }
 
 size_t Doc::opSize(const Op& op) {
-    if (op.kind == kLitAbs || op.kind == kLitRel) return op.raw.size();
+    if (op.kind == kLitAbs || op.kind == kLitRel || op.kind == kAffine)
+        return op.raw.size();
     std::vector<char> tmp;
     return serializeOp(op, tmp) ? tmp.size() : 0;
 }
@@ -393,6 +435,9 @@ bool Doc::buildStat(size_t pid, int depth, std::string& err) {
             self.statFirst = INT64_MAX;
             self.statLast = INT64_MIN;
             return true;
+        } else if (op.kind == kAffine) {
+            err = "affine op inside pattern def";
+            return false;
         }
         if (rangeKnown && opFirst != INT64_MAX) {
             if (opFirst < prevLast) {
@@ -464,6 +509,45 @@ bool Doc::countOps(const std::vector<Op>& ops, int64_t timeBase, int64_t clipLo,
                         sub.last = std::max(sub.last, t);
                     }
                 }
+            }
+            if (sub.count == 0) rangeKnown = false;
+        } else if (op.kind == kAffine) {
+            // Affine ops are absolute-time and legal only at chunk level.
+            if (depth != 0) { err = "affine op inside pattern"; return false; }
+            Cur c{op.raw.data(), op.raw.data() + op.raw.size()};
+            (void)c.u8();
+            (void)c.u32();
+            int64_t t0 = 0, d = 0;
+            for (int f = 0; f < 7 && c.ok; ++f) {
+                const uint8_t mode = c.u8();
+                const int64_t base = c.zig();
+                int64_t step = 0;
+                if (mode == 1) step = c.zig();
+                else if (mode != 0) { err = "bad affine field"; return false; }
+                if (f == 0) { t0 = base; d = step; }
+            }
+            if (!c.ok) { err = "truncated affine"; return false; }
+            // Count indices k in [0,n) with clipLo <= t0+k*d < clipHi.
+            // d >= 0 (parseAffine rejects negative), so the kept range is
+            // contiguous: [firstGE(clipLo), firstGE(clipHi)).
+            auto firstGE = [&](int64_t bound) -> uint32_t {
+                if (d == 0) return t0 >= bound ? 0 : op.n;
+                const int64_t diff = clipMinus(bound, t0);  // bound - t0, sat
+                if (diff <= 0) return 0;
+                const int64_t q = diff / d + (diff % d != 0);
+                return q >= int64_t(op.n) ? op.n : uint32_t(q);
+            };
+            const uint32_t cLo = clipHi <= clipLo ? op.n : firstGE(clipLo);
+            const uint32_t cHi = clipHi <= clipLo ? 0 : firstGE(clipHi);
+            const uint32_t kept = cHi > cLo ? cHi - cLo : 0;
+            sub.count = kept;
+            if (kept) {
+                // t(k) = t0 + k*d; the product fits u64 and the sum fits
+                // int64 for every k < n (parseAffine checked the endpoint).
+                const uint64_t pLo = uint64_t(cLo) * uint64_t(d);
+                const uint64_t pHi = uint64_t(cHi - 1) * uint64_t(d);
+                sub.first = int64_t(uint64_t(t0) + pLo);
+                sub.last = int64_t(uint64_t(t0) + pHi);
             }
             if (sub.count == 0) rangeKnown = false;
         } else if (op.kind == kInst || op.kind == kBurst) {
@@ -594,7 +678,8 @@ bool Doc::analyze(std::string& err) {
             return false;
         }
     }
-    uint64_t expandedTotal = 0, literalEvents = 0, uniqEv = 0, uniqNotes = 0;
+    uint64_t expandedTotal = 0, literalEvents = 0, affineEvents = 0,
+             uniqEv = 0, uniqNotes = 0;
     int64_t prevLast = INT64_MIN;
     for (ChunkDoc& ch : chunks) {
         CountOut o;
@@ -618,8 +703,10 @@ bool Doc::analyze(std::string& err) {
     // stack-weighted notes in the pattern table (stackSum was decoded with
     // each literal op at parse time).
     for (const ChunkDoc& ch : chunks)
-        for (const Op& op : ch.ops)
+        for (const Op& op : ch.ops) {
             if (op.kind == kLitAbs) literalEvents += op.n;
+            if (op.kind == kAffine) affineEvents += op.n;
+        }
     for (const PatternDoc& p : patterns)
         for (const Op& op : p.ops)
             if (op.kind == kLitAbs || op.kind == kLitRel) {
@@ -628,6 +715,7 @@ bool Doc::analyze(std::string& err) {
             }
     info.logicalEvents = expandedTotal;
     info.literalEvents = literalEvents;
+    info.affineEvents = affineEvents;
     info.uniqueEvents = uniqEv;
     info.uniqueNotes = uniqNotes;
     info.chunkCount = chunks.size();

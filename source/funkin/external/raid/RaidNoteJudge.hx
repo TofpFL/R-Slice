@@ -116,6 +116,32 @@ class RaidNoteJudge
 	/** Same-direction run boundary: gap larger than this starts a run. */
 	static inline var RUN_GAP_MS:Float = 10.0;
 
+	/**
+	 * Density-bypass merge (set by Strumline when the circuit-breaker is
+	 * active): batchResolve aggregates ALL due records per direction for
+	 * the whole tick into one run each instead of flushing on every
+	 * direction change. At >2048 notes/sec the per-run script-event and
+	 * sound costs dominate the frame; merging keeps tallies/health/score
+	 * stack-linear-exact while collapsing ~36k raidJudgeRun calls/sec to
+	 * ~4 per tick. Only ever set while bypass is on — normal sections
+	 * keep per-run ordering.
+	 */
+	public var mergeBypass:Bool = false;
+	/** Ticks of merge hysteresis left after mergeBypass drops — the
+	 *  bypass exit used to flush the whole accumulated backlog as
+	 *  individual runs (~400-680ms judge spikes). While a real backlog
+	 *  remains we keep merging; tallies stay exact either way. */
+	static inline var MERGE_HOLD_TICKS:Int = 480;
+	static inline var MERGE_HOLD_MIN_UNRESOLVED:Int = 2048;
+	var mergeHoldTicks:Int = 0;
+	var mgOrder:Array<Int> = [];
+	var mgTime:Array<Float> = [];
+	var mgDir:Array<Int> = [];
+	var mgData:Array<Int> = [];
+	var mgUid:Array<Float> = [];
+	var mgStack:Array<Float> = [];
+	var mgEvents:Array<Int> = [];
+
 	public var compareMode:Bool = false;
 
 	// Comparison-mode counters (logged periodically).
@@ -155,6 +181,7 @@ class RaidNoteJudge
 		expActive = false;
 		expStack = 0;
 		expEvents = 0;
+		mergeHoldTicks = 0;
 	}
 
 	/**
@@ -275,6 +302,12 @@ class RaidNoteJudge
 		return pdata[i] % Strumline.KEY_COUNT;
 	}
 
+	/** Note time of record `i` without materializing. */
+	public inline function timeAt(i:Int):Float
+	{
+		return times[i];
+	}
+
 	/**
 	 * Materialize the `NoteSprite` for record `i` and hand it to the normal
 	 * sprite judgement path. Idempotent — returns the existing sprite if the
@@ -284,6 +317,8 @@ class RaidNoteJudge
 	public function materialize(i:Int):Null<NoteSprite>
 	{
 		if (i < head || i >= datas.length) return null;
+		// Run records have no per-note identity — never sprite them.
+		if (pnEvents[i] != 0) return null;
 		var s:Null<NoteSprite> = sprites[i];
 		if (s != null) return s;
 
@@ -355,7 +390,10 @@ class RaidNoteJudge
 		var count:Int = datas.length;
 		for (i in head...count)
 		{
-			if (sprites[i] != null) continue;
+			// Run records (pnEvents != 0) carry no per-note identity —
+			// they can never be hit. They only reach this side via the
+			// density bypass, where they resolve as ordinary miss-runs.
+			if (sprites[i] != null || pnEvents[i] != 0) continue;
 			var t:Float = times[i];
 			if (t < songPosition - w) continue;
 			if (t > songPosition + w) break;
@@ -449,6 +487,19 @@ class RaidNoteJudge
 	 */
 	function batchResolve(songPosition:Float, isControlled:Bool):Void
 	{
+		if (mergeBypass)
+		{
+			mergeHoldTicks = MERGE_HOLD_TICKS;
+			batchResolveMerged(songPosition, isControlled);
+			return;
+		}
+		if (mergeHoldTicks > 0 && datas.length - scanCursor > MERGE_HOLD_MIN_UNRESOLVED)
+		{
+			mergeHoldTicks--;
+			batchResolveMerged(songPosition, isControlled);
+			return;
+		}
+		mergeHoldTicks = 0;
 		var count:Int = datas.length;
 		var scannedFrom:Int = scanCursor;
 		var missEdge:Float = Constants.HIT_WINDOW_MS;
@@ -529,6 +580,102 @@ class RaidNoteJudge
 				runData, stackSum, nEvents, uid);
 			RaidProf.end("jrun");
 		}
+	}
+
+	/**
+	 * Density-bypass resolution: accumulate every due record into one
+	 * aggregate per direction for the whole tick, then flush each once.
+	 * Stack sums stay exact (Float, integer-valued); ordering within a
+	 * direction is preserved by first-seen flush order. Only active while
+	 * Strumline's density circuit-breaker is engaged — see mergeBypass.
+	 */
+	function batchResolveMerged(songPosition:Float, isControlled:Bool):Void
+	{
+		var count:Int = datas.length;
+		var scannedFrom:Int = scanCursor;
+		var missEdge:Float = Constants.HIT_WINDOW_MS;
+		var i:Int = scanCursor;
+		if (mgTime.length < Strumline.KEY_COUNT)
+		{
+			for (k in 0...Strumline.KEY_COUNT)
+			{
+				mgTime.push(0);
+				mgDir.push(0);
+				mgData.push(0);
+				mgUid.push(0);
+				mgStack.push(0);
+				mgEvents.push(0);
+			}
+		}
+		mgOrder.resize(0);
+		while (i < count)
+		{
+			var t:Float = times[i];
+			var due:Bool = isControlled
+				? songPosition > t + missEdge
+				: songPosition >= t;
+			if (!due) break;
+			if (sprites[i] != null)
+			{
+				// Sprite-owned record: flush accumulated runs first so
+				// ordering around it is preserved, then skip it.
+				flushMerged(isControlled);
+				i++;
+				continue;
+			}
+			var d:Int = dirAt(i);
+			if (d < 0) d += Strumline.KEY_COUNT;
+			// mgStack[d] == 0 doubles as the unseen marker — every record
+			// contributes stack >= 1, so a seen direction is always > 0.
+			if (mgStack[d] == 0)
+			{
+				mgOrder.push(d);
+				mgTime[d] = t;
+				mgDir[d] = d;
+				mgData[d] = pdata[i];
+				mgUid[d] = puid[i];
+			}
+			var ne:Int = pnEvents[i];
+			if (ne > 0)
+			{
+				mgStack[d] += pstackSum[i];
+				mgEvents[d] += ne;
+			}
+			else
+			{
+				var s:Int = pstack[i];
+				mgStack[d] += s > 0 ? s : 1;
+				mgEvents[d]++;
+			}
+			i++;
+		}
+		flushMerged(isControlled);
+		scanCursor = i;
+		RaidProf.count("jscan", scanCursor - scannedFrom);
+		RaidProf.count("jres", scanCursor - scannedFrom);
+	}
+
+	function flushMerged(isControlled:Bool):Void
+	{
+		for (k in 0...mgOrder.length)
+		{
+			var d:Int = mgOrder[k];
+			var stackSum:Float = mgStack[d];
+			var nEvents:Int = mgEvents[d];
+			mgStack[d] = 0;
+			mgEvents[d] = 0;
+			if (stackSum <= 0) continue;
+			RaidProf.count("jflush");
+			var ps:PlayState = PlayState.instance;
+			if (ps != null)
+			{
+				RaidProf.begin("jrun");
+				ps.raidJudgeRun(strumline, isControlled, mgTime[d],
+					mgDir[d], mgData[d], stackSum, nEvents, mgUid[d]);
+				RaidProf.end("jrun");
+			}
+		}
+		mgOrder.resize(0);
 	}
 
 	function compact(songPosition:Float):Void
@@ -675,10 +822,19 @@ class RaidNoteJudge
 		var tag:Float = pp[off];
 		if (tag >= 0) return 1;
 		if (tag == -2.0) return Std.int(pp[off + 3]);
+		if (tag == -3.0)
+			return Std.int(pp[off + 3]) * elemBodyLogical(pp, off + 6,
+				Std.int(pp[off + 5]));
 		if (tag != -1.0) return 0;
-		var G:Int = Std.int(pp[off + 2]);
+		return elemBodyLogical(pp, off + 3, Std.int(pp[off + 2]));
+	}
+
+	/** Logical notes in a BLOCK/REPEAT group section: `G` groups at `gc`. */
+	static function elemBodyLogical(pp:cpp.Pointer<Float>, gc:Int,
+		G:Int):Int
+	{
 		var n:Int = 0;
-		var c:Int = off + 3;
+		var c:Int = gc;
 		for (g in 0...G)
 		{
 			n += Std.int(pp[c + 2]);
@@ -734,7 +890,8 @@ class RaidNoteJudge
 	 * output is bit-identical to the equivalent format-1 literals.
 	 */
 	public static function forEachGroupNote(pp:cpp.Pointer<Float>, gc:Int,
-		gEnd:Int, t:Float, cb:ElementNoteCb):Void
+		gEnd:Int, t:Float, cb:ElementNoteCb,
+		uidBias:Float = 0):Void
 	{
 		var data:Int = Std.int(pp[gc]);
 		var lengthMs:Float = pp[gc + 1];
@@ -772,7 +929,7 @@ class RaidNoteJudge
 				nextStart = segIdx + 1 < segN ? pp[segs + 3] : 1e30;
 			}
 			cb(t, data, lengthMs, Std.int(stack),
-				segUid + (i - segStart) * segStep);
+				segUid + (i - segStart) * segStep + uidBias);
 		}
 	}
 
@@ -807,6 +964,29 @@ class RaidNoteJudge
 			var us:Float = pp[off + 9];
 			for (i in 0...count)
 				cb(t0 + i * dt, data, len, Std.int(s0 + i * ss), u0 + i * us);
+			return;
+		}
+		if (tag == -3.0)
+		{
+			// REPEAT: R identical BLOCK bodies at stride dt; repeat r
+			// sits at t0 + r*dt with every uid shifted by r*uStep.
+			var t0:Float = pp[off + 1];
+			var dt:Float = pp[off + 2];
+			var R:Int = Std.int(pp[off + 3]);
+			var uStep:Float = pp[off + 4];
+			var G:Int = Std.int(pp[off + 5]);
+			var gc:Int = off + 6;
+			for (r in 0...R)
+			{
+				var rt:Float = t0 + r * dt;
+				var ub:Float = r * uStep;
+				for (g in 0...G)
+				{
+					var gEnd:Int = groupEnd(pp, gc);
+					forEachGroupNote(pp, gc, gEnd, rt, cb, ub);
+					gc = gEnd;
+				}
+			}
 			return;
 		}
 		if (tag != -1.0) return;

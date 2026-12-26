@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>R-Slice Tool — Web</title>
+<style>
+  :root {
+    --bg: #0c101a; --panel: #141c2c; --panel2: #182238; --line: #2d3c5f;
+    --text: #e8eefb; --dim: #8aa0c8; --accent: #78dcff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 "Segoe UI", system-ui, sans-serif;
+    display: flex; flex-direction: column; min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px;
+    padding: 12px 20px;
+    background: linear-gradient(#10202c, #0a0e18);
+    border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 22px; margin: 0; color: var(--accent); letter-spacing: 1px; }
+  header .sub { color: var(--dim); font-size: 12px; }
+  #status {
+    margin-left: auto; font-weight: 700; font-size: 13px; letter-spacing: 1px;
+    padding: 4px 12px; border-radius: 4px; border: 1px solid var(--line);
+  }
+  #status.idle { color: #5adc82; }
+  #status.busy { color: #ffc850; }
+  #status.err { color: #ff5a5a; }
+  #engineState { color: var(--dim); font-size: 12px; }
+  main { flex: 1; padding: 14px 20px; display: flex; flex-direction: column; gap: 12px; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  label.tag {
+    width: 90px; flex: none; color: #8ca0c8; font-size: 12px; font-weight: 700;
+    letter-spacing: 1px;
+  }
+  input[type=text] {
+    flex: 1; background: var(--panel2); border: 1px solid var(--line);
+    color: var(--text); border-radius: 6px; padding: 8px 10px; font: inherit;
+    outline: none;
+  }
+  input[type=text]:focus { border-color: var(--accent); }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 8px 14px; font: inherit; font-weight: 600;
+    cursor: pointer; letter-spacing: .5px;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  #fileName { color: var(--dim); font-size: 12px; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .act {
+    border-radius: 8px; padding: 12px 10px; text-align: center;
+    border: 1px solid var(--line); background: var(--panel);
+    font-weight: 700; letter-spacing: 1px; font-size: 15px;
+  }
+  .act small { display: block; font-weight: 400; font-size: 11px; color: var(--dim); margin-top: 3px; letter-spacing: 0; }
+  .act:hover:not(:disabled) { filter: brightness(1.25); }
+  #logWrap { position: relative; flex: 1; min-height: 220px; }
+  #log {
+    position: absolute; inset: 0; overflow: auto;
+    background: #080b12; border: 1px solid var(--line); border-radius: 6px;
+    padding: 10px 12px; margin: 0;
+    font: 12px/1.5 "Cascadia Mono", Consolas, monospace;
+    white-space: pre-wrap; word-break: break-all;
+  }
+  #saveLog {
+    position: absolute; top: 6px; right: 8px; z-index: 2;
+    font-size: 11px; padding: 3px 10px;
+  }
+  .drop {
+    border: 2px dashed var(--line); border-radius: 10px; padding: 26px;
+    text-align: center; color: var(--dim);
+  }
+  .drop.over { border-color: var(--accent); color: var(--accent); }
+  footer { padding: 8px 20px; color: #54648a; font-size: 11px; border-top: 1px solid var(--line); }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>R-SLICE TOOL</h1>
+    <div class="sub">web front-end &middot; raid_engine compiled to WebAssembly</div>
+  </div>
+  <span id="engineState">engine: loading&hellip;</span>
+  <span id="status" class="idle">IDLE</span>
+</header>
+<main>
+  <div id="dropZone" class="drop">
+    Drop <b>.raid</b> files here, or use BROWSE below &mdash; multiple files run as a batch.
+  </div>
+  <div class="row">
+    <span class="tag">INPUT</span>
+    <button id="browse">BROWSE .RAID</button>
+    <input id="fileInput" type="file" accept=".raid" multiple class="hidden">
+    <span id="fileName">no file selected</span>
+  </div>
+  <div class="row">
+    <span class="tag">EXTRA ARGS</span>
+    <input id="args" type="text" placeholder="window: startMs endMs &middot; patterns: optional range">
+  </div>
+  <div class="grid" id="actions"></div>
+  <div id="logWrap">
+    <button id="saveLog">SAVE LOG</button>
+    <pre id="log"></pre>
+  </div>
+</main>
+<footer>runs entirely in your browser &middot; files never leave this page &middot; same engine as raid_engine.exe</footer>
+<script src="app.js"></script>
+</body>
+</html>

@@ -65,6 +65,8 @@ void rs_notes_setDir(int h, int dir,
 
 void rs_notes_add(int h, float time, int dir);
 void rs_notes_kill(int h, int index);
+// ms past strike time before a flag-less note self-expires in-shader.
+void rs_notes_setKillGrace(int h, float graceMs);
 void rs_notes_removePrefix(int h, int n);
 
 // Draw one frame. now=conductor time ms, pxPerMs=PIXELS_PER_MS*scrollSpeed,

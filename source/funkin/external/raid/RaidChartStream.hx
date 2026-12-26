@@ -185,7 +185,7 @@ class RaidChartStream
 			cacheStats = stats;
 			var errPtr = RaidEngine.lastError(engine);
 			var errStr:String = errPtr != null ? errPtr : "";
-			trace('[RAID-STREAM] t=' + Std.int(nowMs) + 'ms kind=' + kind +
+			var line:String = '[RAID-STREAM] t=' + Std.int(nowMs) + 'ms kind=' + kind +
 				' ev/s=' + Std.int(rate) +
 				(errStr.length > 0 ? ' ERR=' + errStr : '') +
 				' events=' + Std.int(logicalEvents) +
@@ -201,7 +201,9 @@ class RaidChartStream
 				' qO=' + (opponent.raidQHead < 0 ? "-" : '' + Std.int(opponent.raidQHead - nowMs)) +
 				'/' + (opponent.raidQTail < 0 ? "-" : '' + Std.int(opponent.raidQTail - nowMs)) +
 				' cache{' + stats + '}' +
-				framePercentiles() + RaidProf.reportAndReset());
+				framePercentiles() + RaidProf.reportAndReset();
+			trace(line);
+			RaidProf.logLine(line);
 			logCalls(nowMs);
 			frameWorstMs = 0;
 		}

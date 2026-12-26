@@ -10,31 +10,11 @@
 
 namespace pendwalk {
 
-// Expand one format-2 element into literal records.
-// rec: [timeMs, data, lengthMs, stack, uid]
-inline void expandElem(const double* p, std::vector<double>& out) {
-    if (p[0] >= 0.0) {
-        for (int i = 0; i < 5; ++i) out.push_back(p[i]);
-        return;
-    }
-    if (p[0] == -2.0) {  // RUN
-        const double t0 = p[1], dt = p[2], cnt = p[3];
-        const double data = p[4], len = p[5], s0 = p[6], sStep = p[7];
-        const double u0 = p[8], uStep = p[9];
-        for (int64_t i = 0; i < int64_t(cnt); ++i) {
-            out.push_back(t0 + double(i) * dt);
-            out.push_back(data);
-            out.push_back(len);
-            out.push_back(s0 + double(i) * sStep);
-            out.push_back(u0 + double(i) * uStep);
-        }
-        return;
-    }
-    if (p[0] != -1.0) return;  // corrupt tag — emit nothing
-    // BLOCK
-    const double t = p[1];
-    const int64_t G = int64_t(p[2]);
-    size_t off = 3;
+// Shared BLOCK/REPEAT group-section decoder: `G` groups starting at
+// `off`, all notes at timestamp `t` with every uid shifted by `uidBias`.
+inline void expandBody(const double* p, size_t off, int64_t G,
+                       double t, double uidBias,
+                       std::vector<double>& out) {
     for (int64_t g = 0; g < G; ++g) {
         const double data = p[off], len = p[off + 1], cnt = p[off + 2];
         const double s0 = p[off + 4], step = p[off + 5];
@@ -69,10 +49,45 @@ inline void expandElem(const double* p, std::vector<double>& out) {
             out.push_back(data);
             out.push_back(len);
             out.push_back(stacks[size_t(i)]);
-            out.push_back(uidAt + (double(i) - startIdx) * useg);
+            out.push_back(uidAt + (double(i) - startIdx) * useg + uidBias);
         }
         off = segPos + 1 + 3 * size_t(segs);
     }
+}
+
+// Expand one format-2 element into literal records.
+// rec: [timeMs, data, lengthMs, stack, uid]
+inline void expandElem(const double* p, std::vector<double>& out) {
+    if (p[0] >= 0.0) {
+        for (int i = 0; i < 5; ++i) out.push_back(p[i]);
+        return;
+    }
+    if (p[0] == -2.0) {  // RUN
+        const double t0 = p[1], dt = p[2], cnt = p[3];
+        const double data = p[4], len = p[5], s0 = p[6], sStep = p[7];
+        const double u0 = p[8], uStep = p[9];
+        for (int64_t i = 0; i < int64_t(cnt); ++i) {
+            out.push_back(t0 + double(i) * dt);
+            out.push_back(data);
+            out.push_back(len);
+            out.push_back(s0 + double(i) * sStep);
+            out.push_back(u0 + double(i) * uStep);
+        }
+        return;
+    }
+    if (p[0] == -3.0) {  // REPEAT: R BLOCK bodies at stride dt
+        const double t0 = p[1], dt = p[2];
+        const int64_t R = int64_t(p[3]);
+        const double uStep = p[4];
+        const int64_t G = int64_t(p[5]);
+        for (int64_t r = 0; r < R; ++r)
+            expandBody(p, 6, G, t0 + double(r) * dt,
+                       double(r) * uStep, out);
+        return;
+    }
+    if (p[0] != -1.0) return;  // corrupt tag — emit nothing
+    // BLOCK
+    expandBody(p, 3, int64_t(p[2]), p[1], 0.0, out);
 }
 
 // Walk `ne` elements starting at `base`, invoking cb(elemPtr, elemIndex)

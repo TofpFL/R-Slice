@@ -126,8 +126,10 @@ struct PackPick {
 };
 
 static int convert(const std::string& in, const std::string& out,
-                   const PackPick& opp, const PackPick& player) {
+                   const PackPick& opp, const PackPick& player,
+                   bool affine) {
     raid::EncodeOptions opt;
+    opt.affine = affine;
     raid::Info info;
     std::string err;
 
@@ -207,6 +209,8 @@ static int convert(const std::string& in, const std::string& out,
     std::printf("  logical events : %llu\n", (unsigned long long)info.logicalEvents);
     std::printf("  literal events : %llu (%.1f%%)\n", (unsigned long long)info.literalEvents,
                 info.logicalEvents ? 100.0 * double(info.literalEvents) / double(info.logicalEvents) : 0.0);
+    if (info.affineEvents)
+        std::printf("  affine events  : %llu\n", (unsigned long long)info.affineEvents);
     std::printf("  unique notes   : %llu in %llu stored events (pattern table)\n",
                 (unsigned long long)info.uniqueNotes, (unsigned long long)info.uniqueEvents);
     std::printf("  patterns       : %llu\n", (unsigned long long)info.patternCount);
@@ -840,6 +844,98 @@ static int stressgen(int argc, char** argv) {
     std::printf("wrote %s: reps=%llu motif=%d period=%.1fms expanded=%llu stack=%u\n",
                 out.c_str(), (unsigned long long)reps, m, periodMs,
                 (unsigned long long)expanded, stack);
+    return 0;
+}
+
+// jackgen: playable stacked-note test chart. Emits `seconds` of jacks at
+// `jackHz` jacks/sec; each jack is TWO identical events (same timeUs,
+// lane, side) so the packed stream holds two same-(t,lane) records — the
+// squashed-jack shape Chart::finalize would merge into stack=N. Lanes
+// follow a deterministic mixed walk; every ~18th jack starts a same-lane
+// run so multi-note stacks form in one lane. Sparse opponent taps keep
+// the second strumline alive.
+//   raid_engine jackgen <out.raid> [seconds] [jackHz] [keys] [oppEvery]
+static int jackgen(int argc, char** argv) {
+    if (argc < 3) {
+        std::printf("usage: raid_engine jackgen <out.raid> [seconds]"
+                    " [jackHz] [keys] [oppEvery]\n");
+        return 1;
+    }
+    const std::string out = argv[2];
+    const double seconds = argc > 3 ? std::atof(argv[3]) : 60.0;
+    const double jackHz = argc > 4 ? std::atof(argv[4]) : 6.0;
+    const int keys = argc > 5 ? std::atoi(argv[5]) : 4;
+    const int oppEvery = argc > 6 ? std::atoi(argv[6]) : 4;
+    if (seconds <= 0 || jackHz <= 0 || keys < 1 || keys > 9 ||
+        (oppEvery != 0 && oppEvery < 1)) {
+        std::printf("bad params (seconds>0, jackHz>0, keys 1..9)\n");
+        return 1;
+    }
+    const int jacks = int(seconds * jackHz + 0.5);
+    const int64_t stepUs = int64_t(1000000.0 / jackHz + 0.5);
+    const int64_t startUs = 4000000;  // 4 s lead-in before the first jack
+
+    std::vector<raid::Event> evs;
+    evs.reserve(size_t(jacks) * 2 + size_t(jacks) / std::max(1, oppEvery) + 8);
+    uint32_t rng = 0x9E3779B9u;
+    auto rnd = [&] {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng;
+    };
+    int lane = 1;
+    int runLeft = 0;
+    uint64_t pNotes = 0, oNotes = 0;
+    for (int j = 0; j < jacks; ++j) {
+        if (runLeft > 0) {
+            --runLeft;  // same-lane run: keep `lane`
+        } else {
+            const uint32_t r = rnd() % 100;
+            int step = 0;
+            if (r < 70) step = (rnd() & 1) ? 1 : -1;
+            else if (r < 90) step = (rnd() & 1) ? 2 : -2;
+            lane = ((lane + step) % keys + keys) % keys;
+            if (j > 0 && j % 18 == 0) runLeft = int(rnd() % 2);  // 1-2 extra same-lane jacks
+        }
+        const int64_t t = startUs + int64_t(j) * stepUs;
+        for (int k = 0; k < 2; ++k) {
+            raid::Event e;
+            e.timeUs = t;
+            e.lane = uint8_t(lane);
+            e.side = 1;
+            evs.push_back(e);
+        }
+        pNotes += 2;
+        if (oppEvery > 0 && j % oppEvery == 0) {
+            raid::Event e;
+            e.timeUs = t;
+            e.lane = uint8_t((lane + keys / 2) % keys);
+            e.side = 0;
+            evs.push_back(e);
+            ++oNotes;
+        }
+    }
+
+    Chart meta;
+    meta.title = "jacktest";
+    meta.difficulty = "Normal";
+    meta.keys = keys;
+    meta.speed = 1.0;
+    meta.tempo.push_back({0, 120});
+    meta.lengthMs = double(evs.back().timeUs) / 1000.0;
+    meta.playerNotes = pNotes;
+    meta.opponentNotes = oNotes;
+    raid::EncodeOptions opt;
+    raid::Info info;
+    std::string err;
+    if (!raid::writeRaid(out, evs, raid::chartMetaJson(meta), opt, &info, err)) {
+        std::printf("encode failed: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("wrote %s: %d jacks @ %.1fHz, %llu player + %llu opp events"
+                " -> %llu logical, %llu chunks\n",
+                out.c_str(), jacks, jackHz,
+                (unsigned long long)pNotes, (unsigned long long)oNotes,
+                (unsigned long long)info.logicalEvents,
+                (unsigned long long)info.chunkCount);
     return 0;
 }
 
@@ -2015,6 +2111,50 @@ static int upgradeOne(const std::string& path) {
     return 0;
 }
 
+// Re-enccodes a .raid with affine (op-5, format v3) run extraction: decodes
+// the full event stream and writes a new file — the original is untouched.
+// Holds every event in memory, same constraint as any full re-encode.
+static int affineCmd(const std::string& in, const std::string& out) {
+    raid::Reader rd;
+    std::string err;
+    if (!rd.open(in, err)) {
+        std::printf("open failed: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<raid::Event> events;
+    const uint64_t nc = rd.info().chunkCount;
+    for (uint64_t i = 0; i < nc; ++i) {
+        if (!rd.chunkEvents(size_t(i), events, err)) {
+            std::printf("decode failed at chunk %llu: %s\n",
+                        (unsigned long long)i, err.c_str());
+            rd.close();
+            return 1;
+        }
+    }
+    const std::string meta = rd.metaJson();
+    rd.close();
+
+    raid::EncodeOptions opt;
+    opt.affine = true;
+    raid::Info info;
+    if (!raid::writeRaid(out, events, meta, opt, &info, err)) {
+        std::printf("encode failed: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("%s -> %s\n", in.c_str(), out.c_str());
+    std::printf("  logical events : %llu\n", (unsigned long long)info.logicalEvents);
+    std::printf("  literal events : %llu (%.1f%%)\n",
+                (unsigned long long)info.literalEvents,
+                info.logicalEvents ? 100.0 * double(info.literalEvents) / double(info.logicalEvents) : 0.0);
+    std::printf("  affine events  : %llu\n", (unsigned long long)info.affineEvents);
+    std::printf("  patterns       : %llu\n", (unsigned long long)info.patternCount);
+    std::printf("  chunks         : %llu\n", (unsigned long long)info.chunkCount);
+    std::printf("  payload bytes  : %llu raw -> %llu stored (%.2fx)\n",
+                (unsigned long long)info.rawBytes, (unsigned long long)info.storedBytes,
+                info.storedBytes ? double(info.rawBytes) / double(info.storedBytes) : 0.0);
+    return 0;
+}
+
 static int upgradeCmd(int argc, char** argv) {
     int fails = 0, done = 0;
     for (int i = 0; i < argc; ++i) {
@@ -2045,6 +2185,8 @@ int main(int argc, char** argv) {
                     "      [--opponent-pack f.rchr] [--player-pack f.rchr]\n"
                     "      [--opponent-pack-embed f] [--player-pack-embed f]\n"
                     "      [--opponent-name n] [--player-name n]\n"
+                    "      [--codec affine|original]   op-5 affine runs (v3) vs\n"
+                    "                                   classic literals (default)\n"
                     "  raid_engine info <file.raid>\n"
                     "  raid_engine verify <file.raid>\n"
                     "  raid_engine window <file.raid> <startMs> <endMs>\n"
@@ -2058,10 +2200,13 @@ int main(int argc, char** argv) {
                     "  raid_engine repgen <out.raid> <repeats> <motif> <periodMs> [chunkEv] [stack] [keys]\n"
                     "  raid_engine litgen <out.raid> <events> <durationMs> <chunkEvents> [keys]\n"
                     "  raid_engine stressgen <out.raid> <repeats> <motif> <periodMs> [stack] [keys]\n"
+                    "  raid_engine jackgen <out.raid> [seconds] [jackHz] [keys] [oppEvery]\n"
                     "  raid_engine densgen <out.raid> <sec> <evPerSec> <chunkEvents> [susEvery] [overlapEvery] [keys]\n"
                     "  raid_engine densbench <file.raid>\n"
                     "  raid_engine rchr pack|list|unpack ...\n"
-                    "  raid_engine upgrade <file|dir>...   re-stamp format version\n");
+                    "  raid_engine upgrade <file|dir>...   re-stamp format version\n"
+                    "  raid_engine affine <in.raid> <out.raid>\n"
+                    "                                   re-encode with affine ops (v3)\n");
         return argc < 2 ? 2 : 1;
     }
     const std::string cmd = argv[1];
@@ -2070,6 +2215,7 @@ int main(int argc, char** argv) {
         // external .rchr reference in the .raid trailer (--*-pack-embed
         // stores the bytes instead); --*-name overrides the character name.
         PackPick opp, player;
+        bool affine = false;
         if ((argc - 4) % 2 != 0) {
             std::printf("convert flags must come in --flag value pairs\n");
             return 2;
@@ -2083,10 +2229,17 @@ int main(int argc, char** argv) {
             else if (flag == "--player-pack-embed") { player.embedBytes = true; dst = &player; }
             else if (flag == "--opponent-name") { opp.name = argv[i + 1]; continue; }
             else if (flag == "--player-name") { player.name = argv[i + 1]; continue; }
+            else if (flag == "--codec") {
+                const std::string c = argv[i + 1];
+                if (c == "affine") affine = true;
+                else if (c == "original") affine = false;
+                else { std::printf("unknown codec: %s (affine|original)\n", c.c_str()); return 2; }
+                continue;
+            }
             else { std::printf("unknown convert flag: %s\n", flag.c_str()); return 2; }
             dst->file = argv[i + 1];
         }
-        return convert(argv[2], argv[3], opp, player);
+        return convert(argv[2], argv[3], opp, player, affine);
     }
     if (cmd == "info" && argc >= 3) return info(argv[2]);
     if (cmd == "verify" && argc >= 3) return verify(argv[2]);
@@ -2107,6 +2260,7 @@ int main(int argc, char** argv) {
     if (cmd == "repgen" && argc >= 6) return repgen(argc, argv);
     if (cmd == "litgen" && argc >= 6) return litgen(argc, argv);
     if (cmd == "stressgen" && argc >= 6) return stressgen(argc, argv);
+    if (cmd == "jackgen" && argc >= 3) return jackgen(argc, argv);
     if (cmd == "densbench" && argc >= 3)
         return densbench(argv[2], argc >= 4 && std::string(argv[3]) == "rt",
                         argc >= 5 ? std::strtoull(argv[4], nullptr, 10) : 0);
@@ -2121,6 +2275,7 @@ int main(int argc, char** argv) {
     if (cmd == "flppatterns" && argc >= 3) return flppatterns(argv[2]);
     if (cmd == "raidedit" && argc >= 3) return raidedit(argc, argv);
     if (cmd == "upgrade" && argc >= 3) return upgradeCmd(argc - 2, argv + 2);
+    if (cmd == "affine" && argc >= 4) return affineCmd(argv[2], argv[3]);
     std::printf("unknown or incomplete command\n");
     return 2;
 }

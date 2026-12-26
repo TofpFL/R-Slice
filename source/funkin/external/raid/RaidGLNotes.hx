@@ -14,6 +14,7 @@ import openfl.geom.Point;
 import lime.utils.DataPointer;
 import funkin.Conductor;
 import funkin.data.song.SongData.SongNoteData;
+import funkin.play.PlayState;
 import funkin.play.notes.NoteSprite;
 import funkin.play.notes.Strumline;
 
@@ -47,12 +48,26 @@ class RaidGLNotes
 	public var uids:Array<Float> = [];
 	/** Parallel kill flags — set when the note's sprite is judged. */
 	var gdead:Array<Bool> = [];
+	/** Parallel flag: entry has a uidToIndex entry. Aggregate/bypass GL
+	 *  notes have no SongNoteData and can never be uid-killed, so tracking
+	 *  them would flood the map (and every splice rebuild) for nothing. */
+	var tracked:Array<Bool> = [];
+	/** uid -> index into times[] — O(1) kill lookup. The binary search
+	 *  this replaces assumed times[] was sorted, but overlapping REPEAT
+	 *  elements can append out-of-order entries; wrong indices meant
+	 *  kills landed on the wrong instance (vanishing sprites) or missed
+	 *  entirely (notes lingering past the strumline). */
+	var uidToIndex:Map<String, Int> = new Map<String, Int>();
 
 	/** Synthetic uid source for notes that somehow lack `raidUid`. */
 	static var synthUid:Float = -1e15;
 
 	/** First index that can still be on screen; earlier entries are compacted away. */
 	var head:Int = 0;
+	/** Mirrors the shader's uKillGrace — notes past strike+grace are dead. */
+	public var killGraceMs:Float = 180.0;
+	/** Live-window bound that triggers compactDead() — see renderInner. */
+	static inline var SWEEP_THRESHOLD:Int = 32768;
 
 	/** Per-direction render constants captured from real NoteSprites. */
 	var dirData:Array<RaidGLNotesDir> = [];
@@ -70,6 +85,8 @@ class RaidGLNotes
 	var glDirSent:Array<Bool> = [false, false, false, false, false, false, false, false];
 	/** Env override: RAID_GL_NOTES=0 forces the CPU path. */
 	static var glNotesEnv:Null<Bool> = null;
+	/** Last uKillGrace pushed to GL — renderInner re-sends on change. */
+	var lastSentGrace:Float = -1;
 	static var glDebugPrinted:Int = 0;
 	static var glDebugPixelDumped:Bool = false;
 	/** GL draw is deferred to the canvas's RENDER_OPENGL event — lime
@@ -134,7 +151,7 @@ class RaidGLNotes
 	 * deferred-materialization records (judge path). `data` is the
 	 * strumline data int; direction is derived as `data % KEY_COUNT`.
 	 */
-	public function addNoteRaw(time:Float, data:Int, sprite:Null<NoteSprite>, uid:Float = -1):Void
+	public function addNoteRaw(time:Float, data:Int, sprite:Null<NoteSprite>, uid:Float = -1, track:Bool = true):Void
 	{
 		var d:Int = data % Strumline.KEY_COUNT;
 		times.push(time);
@@ -142,6 +159,8 @@ class RaidGLNotes
 		if (uid < 0) uid = synthUid -= 1;
 		uids.push(uid);
 		gdead.push(false);
+		tracked.push(track);
+		if (track) uidToIndex.set(Std.string(uid), times.length - 1);
 		if (dirData[d] == null && sprite == null)
 			sprite = strumline.buildDirProbeSprite(d);
 		if (sprite != null) captureDir(d, sprite);
@@ -170,6 +189,7 @@ class RaidGLNotes
 	public function noteKilled(note:SongNoteData):Void
 	{
 		if (note == null || note.raidUid == -1) return;
+		RaidProf.count("glkill");
 		var idx:Int = findUidIndex(note.raidUid, note.time);
 		if (idx >= 0)
 		{
@@ -178,35 +198,20 @@ class RaidGLNotes
 			if (glHandle >= 0) RaidGLSmoke.notesKill(glHandle, idx);
 			#end
 		}
+		else RaidProf.count("glkmiss");
 	}
 
 	/**
-	 * Index of the note with engine `uid` in the time-sorted arrays
-	 * (binary search on `t`, uid scan inside equal-time runs). -1 when absent.
+	 * Index of the note with engine `uid`. Map lookup — immune to the
+	 * out-of-order appends that overlapping repeat elements produce.
+	 * `t` is accepted for signature compatibility and ignored (uids are
+	 * unique per note).
 	 */
 	function findUidIndex(uid:Float, t:Float):Int
 	{
-		var lo:Int = head;
-		var hi:Int = times.length - 1;
-		while (lo <= hi)
-		{
-			var mid:Int = (lo + hi) >> 1;
-			if (times[mid] < t) lo = mid + 1;
-			else if (times[mid] > t) hi = mid - 1;
-			else
-			{
-				// Scan the equal-time run for the uid.
-				var j:Int = mid;
-				while (j > head && times[j - 1] == t) j--;
-				while (j < times.length && times[j] == t)
-				{
-					if (uids[j] == uid) return j;
-					j++;
-				}
-				return -1;
-			}
-		}
-		return -1;
+		var i = uidToIndex.get(Std.string(uid));
+		if (i == null) return -1;
+		return i;
 	}
 
 	public function reset():Void
@@ -215,6 +220,8 @@ class RaidGLNotes
 		dirs.resize(0);
 		uids.resize(0);
 		gdead.resize(0);
+		tracked.resize(0);
+		uidToIndex.clear();
 		head = 0;
 		dirData = [];
 		glBitmap = null;
@@ -223,6 +230,50 @@ class RaidGLNotes
 		#if (windows && cpp)
 		if (glHandle >= 0) RaidGLSmoke.notesReset(glHandle);
 		#end
+	}
+
+	/**
+	 * Rebuild times[]/dirs[]/uids[]/gdead[]/tracked[] dropping every entry
+	 * the shader could no longer show (killed, or past the kill horizon),
+	 * then restage the GL instance buffer to match. Unlike the prefix
+	 * splice this is order-agnostic, so it also reclaims dead entries
+	 * stranded behind out-of-order appends. Survivors are all live, so
+	 * the restaged instances need no dead flags.
+	 */
+	function compactDead(killCut:Float):Void
+	{
+		var w:Int = 0;
+		for (i in 0...times.length)
+		{
+			if (gdead[i] || times[i] <= killCut) continue;
+			if (w != i)
+			{
+				times[w] = times[i];
+				dirs[w] = dirs[i];
+				uids[w] = uids[i];
+				tracked[w] = tracked[i];
+			}
+			w++;
+		}
+		times.resize(w);
+		dirs.resize(w);
+		uids.resize(w);
+		tracked.resize(w);
+		gdead.resize(w);
+		for (i in 0...w) gdead[i] = false;
+		uidToIndex.clear();
+		for (j in 0...uids.length)
+			if (tracked[j]) uidToIndex.set(Std.string(uids[j]), j);
+		head = 0;
+		#if (windows && cpp)
+		if (glHandle >= 0)
+		{
+			RaidGLSmoke.notesReset(glHandle);
+			for (i in 0...times.length)
+				RaidGLSmoke.notesAdd(glHandle, times[i], dirs[i]);
+		}
+		#end
+		RaidProf.count("glsweep");
 	}
 
 	function captureDir(d:Int, sprite:Null<NoteSprite>):Void
@@ -277,6 +328,26 @@ class RaidGLNotes
 
 		var now:Float = strumline.conductorInUse.getTimeWithDelta();
 		var scrollSpeed:Float = strumline.scrollSpeed;
+		var pxPerMs:Float = PIXELS_PER_MS * scrollSpeed;
+
+		// The kill horizon is a fixed *pixel* distance past the strumline,
+		// not a fixed ms — at high scroll speeds a ms-based grace lets
+		// notes travel hundreds of px past the line before the shader
+		// clips them (the "flies past the strumline" bug at 16x). The px
+		// values reproduce the old 50/30 ms grace at scrollSpeed 1.
+		var humanSide:Bool = strumline.isPlayer
+			&& !(PlayState.instance != null && PlayState.instance.isBotPlayMode);
+		var gracePx:Float = humanSide ? 22.0 : 14.0;
+		killGraceMs = pxPerMs > 0.001
+			? Math.min(500.0, Math.max(1.0, gracePx / pxPerMs)) : 50.0;
+		#if (windows && cpp)
+		if (glHandle >= 0 && killGraceMs != lastSentGrace)
+		{
+			lastSentGrace = killGraceMs;
+			RaidGLSmoke.notesSetKillGrace(glHandle, killGraceMs);
+		}
+		#end
+
 		var dirSign:Float = strumline.isDownscroll ? 1.0 : -1.0;
 		var strumX:Float = strumline.x;
 		var strumY:Float = strumline.y;
@@ -289,10 +360,25 @@ class RaidGLNotes
 		var maxX:Float = camera.viewWidth + 512;
 		var maxY:Float = camera.viewHeight + 512;
 
+		// Advance the head past notes beyond the strumline kill horizon.
+		// Notes without sprites (aggregate judge records, density bypass)
+		// never receive noteKilled(), so without this they would sit in
+		// the arrays until the viewport cutoff far below the strumline.
+		// The GL shader clips them at the same horizon; gdead keeps the
+		// CPU fallback path consistent. times[] is *mostly* sorted —
+		// overlapping repeat elements can invert it — so this only
+		// guarantees a contiguous dead prefix; stragglers are still
+		// shader-killed and get collected on a later pass.
+		var killCut:Float = now - killGraceMs;
+		while (head < times.length && times[head] <= killCut)
+		{
+			gdead[head] = true;
+			head++;
+		}
+
 		// Advance the head past notes that can never be visible again.
 		// Notes are time-sorted; a note exits the far side once
 		// now - time exceeds the scroll distance covering the viewport.
-		var pxPerMs:Float = PIXELS_PER_MS * scrollSpeed;
 		var aheadCut:Float = 1e30;
 		if (pxPerMs > 0.0001)
 		{
@@ -305,15 +391,27 @@ class RaidGLNotes
 			{
 				head++;
 			}
-			if (head >= 4096)
+			// Staging bound: dead entries pile up until this splice, and
+			// every one is still vertex-shaded + uploaded per frame —
+			// 131072 let gldraw hit ~200ms/2s. 8192 keeps the instance
+			// count low; the tracked-only map rebuild is cheap enough.
+			if (head >= 8192)
 			{
 				times.splice(0, head);
 				dirs.splice(0, head);
 				uids.splice(0, head);
 				gdead.splice(0, head);
+				tracked.splice(0, head);
 				#if (windows && cpp)
 				if (glHandle >= 0) RaidGLSmoke.notesRemovePrefix(glHandle, head);
 				#end
+				// Every index shifted down by `head` — rebuild the map
+				// from the live uids (also drops stale keys). Only
+				// tracked entries get string keys — the dense-section
+				// glnotes hotspot was re-stringifying every uid.
+				uidToIndex.clear();
+				for (j in 0...uids.length)
+					if (tracked[j]) uidToIndex.set(Std.string(uids[j]), j);
 				head = 0;
 			}
 			// Ahead cutoff: notes further than the far viewport edge can
@@ -325,7 +423,17 @@ class RaidGLNotes
 				: (camera.viewHeight + 576 + scrollY - strumY - INITIAL_OFFSET_Y);
 			aheadCut = now + aheadPx / pxPerMs;
 		}
+		// Sweep compaction: the prefix splice above only reclaims a
+		// contiguous dead head — out-of-order appends (overlapping repeat
+		// feeds) stall it, and dead instances then pile up in times[] and
+		// the GL instance buffer forever (every staged instance is
+		// vertex-shaded each frame; dead ones are only shader-clipped).
+		// When the window outgrows the bound, rebuild keeping only entries
+		// the shader could still show, then restage GL from scratch.
+		if (times.length - head > SWEEP_THRESHOLD)
+			compactDead(killCut);
 		var count:Int = times.length - head;
+		RaidProf.count("gln", count);
 		if (count <= 0) return;
 
 		// Phase 5D: instanced GL path — zero per-frame vertex work. The
@@ -347,6 +455,11 @@ class RaidGLNotes
 			var i:Int = head + k;
 			if (times[i] > aheadCut) break;
 			it++;
+			// Same self-expiry the GL shader applies — the head-advance
+			// only covers a contiguous dead prefix, so stragglers past
+			// the kill horizon need a per-note check or they scroll
+			// through the strumline forever.
+			if (times[i] <= now - killGraceMs) continue;
 			// Dead (judged) notes can only exist near the judgement
 			// instant — skip the map lookup for everything else.
 			if (times[i] <= now + 500 && gdead[i]) continue;
@@ -411,6 +524,9 @@ class RaidGLNotes
 		if (glHandle < 0) glHandle = -1;
 		if (glHandle < 0) return;
 
+		// Kill grace is pixel-based and pushed per-frame by renderInner
+		// (scroll speed can differ per strumline/song) — nothing to set here.
+
 		// Backfill: notes recorded before the renderer existed.
 		for (i in 0...times.length)
 		{
@@ -426,6 +542,9 @@ class RaidGLNotes
 		{
 			if (gdead[i]) RaidGLSmoke.notesKill(glHandle, i);
 		}
+		// Backfilled entries bypassed addNoteRaw — index them for kills.
+		for (i in 0...uids.length)
+			if (tracked[i]) uidToIndex.set(Std.string(uids[i]), i);
 	}
 
 	/** Upload per-direction constants (16-float layout matching the C++ side). */
@@ -546,11 +665,13 @@ class RaidGLNotes
 	{
 		if (!glPending || glHandle < 0) return;
 		glPending = false;
+		RaidProf.begin("gldraw");
 		RaidGLSmoke.notesDraw(glHandle,
 			glNow, glPxPerMs, glDirSign,
 			glStrumX, glStrumY, glScrollX, glScrollY,
 			glR00, glR01, glR02, glR10, glR11, glR12,
 			glCullX0, glCullY0, glCullX1, glCullY1);
+		RaidProf.end("gldraw");
 	}
 
 	#else

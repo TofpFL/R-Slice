@@ -81,6 +81,14 @@ extern class RaidGLSmoke
 	@:native("rs_notes_kill")
 	public static function notesKill(h:Int, index:Int):Void;
 
+	/**
+	 * Ms past strike time before a note self-expires in the shader —
+	 * for notes with no kill flag (aggregate/bypass records). Human
+	 * side ~miss window; auto side ~0 (dies at the strumline).
+	 */
+	@:native("rs_notes_setKillGrace")
+	public static function notesSetKillGrace(h:Int, graceMs:Float):Void;
+
 	@:native("rs_notes_removePrefix")
 	public static function notesRemovePrefix(h:Int, n:Int):Void;
 

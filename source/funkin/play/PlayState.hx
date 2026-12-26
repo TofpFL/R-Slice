@@ -1624,25 +1624,39 @@ class PlayState extends MusicBeatSubState
     // ORDER: Module, Song, Events, Notes, Stage, Conversation, Characters
     // Modules should get the first chance to cancel the event.
 
+    RaidProf.begin("dmod");
     // super.dispatchEvent(event) dispatches event to module scripts.
     super.dispatchEvent(event);
+    RaidProf.end("dmod");
+    RaidProf.begin("dsong");
     // Dispatch event to song script.
     ScriptEventDispatcher.callEvent(currentSong, event);
+    RaidProf.end("dsong");
 
+    RaidProf.begin("dsev");
     // Dispatch event to event notes
     if (songEvents != null && songEvents.length > 0) SongEventRegistry.callEvent(event);
+    RaidProf.end("dsev");
 
+    RaidProf.begin("dnk");
     // Dispatch event to note kind scripts
     NoteKindManager.callEvent(event);
+    RaidProf.end("dnk");
 
+    RaidProf.begin("dstage");
     // Dispatch event to stage script.
     ScriptEventDispatcher.callEvent(currentStage, event);
+    RaidProf.end("dstage");
 
+    RaidProf.begin("dconv");
     // Dispatch event to conversation script.
     ScriptEventDispatcher.callEvent(currentConversation, event);
+    RaidProf.end("dconv");
 
+    RaidProf.begin("dchar");
     // Dispatch event to character script(s).
     if (currentStage != null) currentStage.dispatchToCharacters(event);
+    RaidProf.end("dchar");
   }
 
   /**
@@ -3570,6 +3584,35 @@ class PlayState extends MusicBeatSubState
       // Judge and hit the note.
       goodNoteHit(targetNote, input);
 
+      // Squashed stacks: format-2 groups expand same-(time,direction)
+      // notes into separate pending records, but they are one musical
+      // event — a single press must judge the whole stack. Siblings at
+      // the exact same timestamp can never receive a second press, so
+      // leaving them pending guarantees an auto-miss.
+      if (dirPending != null && dirPending.length > 0 && raidJudge != null
+        && targetNote.noteData != null)
+      {
+        var tHit:Float = targetNote.noteData.time;
+        var stackIdx:Null<Array<Int>> = null;
+        for (idx in dirPending)
+        {
+          if (raidJudge.timeAt(idx) == tHit)
+          {
+            if (stackIdx == null) stackIdx = [];
+            stackIdx.push(idx);
+          }
+        }
+        if (stackIdx != null)
+        {
+          for (idx in stackIdx)
+          {
+            dirPending.remove(idx);
+            var ss:Null<NoteSprite> = raidJudge.materialize(idx);
+            if (ss != null) goodNoteHit(ss, input);
+          }
+        }
+      }
+
       notesInDirection.remove(targetNote);
 
       // Play the strumline animation.
@@ -3844,9 +3887,10 @@ class PlayState extends MusicBeatSubState
    * stack-linear with integer-exact scoring and all accumulators are
    * Float (exact to 2^53), so run aggregates equal the sum of per-note
    * applyScore calls bit-for-bit. Health is applied once per event —
-   * vanilla applies it once per sprite, i.e. once per record — as a
-   * sequential `health += healthChange` loop, matching vanilla's
-   * accumulation order exactly when scripts do not modify healthChange.
+   * vanilla applies it once per sprite, i.e. once per record — as
+   * `health += healthChange * nEvents` (health is clamped once per
+   * frame, so the product matches the sequential loop up to float ulp;
+   * merged bypass runs make a per-event loop prohibitive).
    *
    * Documented approximations (see JUDGE_BATCH.md):
    * - HitNoteScriptEvent/NoteScriptEvent fire once per run (bounded by
@@ -3921,7 +3965,10 @@ class PlayState extends MusicBeatSubState
       Highscore.tallies.combo = 0;
       songScore += Scoring.getMissScore() * stackSum;
       if (healthChange != 0)
-        for (k in 0...nEvents) health += healthChange;
+        // Merged bypass runs carry huge nEvents — a per-event loop would
+        // cost more than the notes it represents. health is only clamped
+        // once per frame, so the product is equivalent up to float ulp.
+        health += healthChange * nEvents;
       if (playSound)
       {
         var tempVocals:Bool = currentStage != null && currentStage.getBoyfriend()?.tempVocals;

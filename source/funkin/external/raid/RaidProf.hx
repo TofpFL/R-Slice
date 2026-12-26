@@ -13,6 +13,57 @@ class RaidProf
 {
 	public static var enabled:Bool = Sys.getEnv("RAID_PROFILE") != null;
 
+	/**
+	 * Optional file mirror for pipeline telemetry. Set `RAID_PROF_LOG` to
+	 * a path (or `1`/`true` for `raidprof.log` in the working directory)
+	 * and every `[RAID-STREAM]` report line — frame percentiles, pend
+	 * depths, ev/s, sprite counts, `prof{}` stage timings and work
+	 * counters — is appended there. This is the dense-section suspect
+	 * telemetry: pump/emit (stream), drain walk (sdrain), judge resolve
+	 * (jresolve/jcompact), GL notes (glscan/glquad) and sprite pool
+	 * (strum/smat).
+	 */
+	static var logFile:Null<sys.io.FileOutput> = null;
+	static var logFailed:Bool = false;
+	static inline var LOG_DEFAULT_PATH:String = "raidprof.log";
+
+	static function logPath():String
+	{
+		var v:Null<String> = Sys.getEnv("RAID_PROF_LOG");
+		if (v == null || v.length == 0) return "";
+		return (v == "1" || v == "true") ? LOG_DEFAULT_PATH : v;
+	}
+
+	/** Append one telemetry line to the RAID_PROF_LOG file, if enabled. */
+	public static function logLine(line:String):Void
+	{
+		var path:String = logPath();
+		if (path.length == 0 || logFailed) return;
+		if (logFile == null)
+		{
+			try
+			{
+				logFile = sys.io.File.append(path);
+				logFile.writeString("# raidprof log " + haxe.Timer.stamp() + "\n");
+				logFile.flush();
+			}
+			catch (e:Dynamic)
+			{
+				logFailed = true;
+				return;
+			}
+		}
+		try
+		{
+			logFile.writeString(line + "\n");
+			logFile.flush();
+		}
+		catch (e:Dynamic)
+		{
+			logFailed = true;
+		}
+	}
+
 	/** Section name -> accumulated ms since last report. */
 	static var acc:Map<String, Float> = new Map<String, Float>();
 	/** Section name -> start stamp in seconds (haxe.Timer.stamp). */

@@ -151,6 +151,7 @@ class RaidDebugState extends FlxState
 			targetDifficulty: funkin.util.Constants.DEFAULT_DIFFICULTY,
 			targetVariation: funkin.util.Constants.DEFAULT_VARIATION,
 			botPlayMode: Sys.getEnv("RAID_BOTPLAY") != null,
+			showcasePerformance: Sys.getEnv("RAID_SHOWCASE") != null,
 			playtestResults: true
 		}));
 	}

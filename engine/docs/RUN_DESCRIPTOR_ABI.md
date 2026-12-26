@@ -50,12 +50,14 @@ int32_t gh_engine_set_pend_format(void* engine, int32_t fmt);
     semantics to format 1. `tag` *is* `timeMs`.
   - `tag == -1.0` → **BLOCK** descriptor (§3.1).
   - `tag == -2.0` → **RUN** descriptor (§3.2).
+  - `tag == -3.0` → **REPEAT** descriptor (§3.3).
   - Any other negative value → reserved/corrupt; consumer treats as
     protocol error and the session falls back to format 1 (defensive).
 
 Element order per side remains non-decreasing in *first-note time*
-(literals: `timeMs`; BLOCK: its single `timeMs`; RUN: `t0`). Equal times
-keep emit order (stable), matching format-1 ordering exactly.
+(literals: `timeMs`; BLOCK: its single `timeMs`; RUN/REPEAT: `t0`).
+Equal times keep emit order (stable), matching format-1 ordering
+exactly.
 
 ### 2.1 Consumer walk (replaces fixed-stride reads)
 
@@ -194,7 +196,41 @@ split or fall back to literals. If a chart exhibits uid-jump runs,
 future grammar may add `uidSegs` to RUN — deferred until a chart
 motivates it.
 
-### 3.3 Literals
+### 3.3 REPEAT — identical BLOCK body × R (v2.1)
+
+`R` consecutive timestamp spans that are identical modulo a constant
+time stride and uid delta — the "same pattern called X times" case.
+The group section is byte-identical to a BLOCK body (repeat-0 uid
+segments); repeat `r` decodes at `t0 + r·dt` with every uid shifted by
+`r·uidRepStep`.
+
+```
+[0]  -3.0        tag
+[1]  t0          first repeat's timeMs
+[2]  dt          stride ms (> 0, exact)
+[3]  R           repeat count (>= 2; count 1 emits as BLOCK)
+[4]  uidRepStep  uid delta between consecutive repeats
+[5]  G           group count (>= 1)
+[6..] BLOCK group bytes verbatim (repeat-0 uidAtStart values)
+```
+
+Size = `6 + bodyBytes` regardless of `R`. Emission rules (all exact
+double comparisons; any mismatch ends the chain and flushes):
+
+- Consecutive spans must have identical group bytes except each uid
+  segment's `uidAtStart`, which must shift by a single constant
+  `uidRepStep` across ALL segments of ALL groups.
+- `dt` must be constant and `> 0` (bit-exact — emitter verifies).
+- Only BLOCK-eligible spans chain (V7 all-or-nothing still applies per
+  span); a literal span or non-match flushes the pending chain.
+- Chains break at pump-call boundaries only if the next call's first
+  span doesn't continue them — flushAll emits whatever accumulated.
+
+Expire (§4) is repeat-granular like RUN; a partial split advances
+`t0 += k·dt`, `R -= k`, and adds `k·uidRepStep` to every segment's
+`uidAtStart` in place.
+
+### 3.4 Literals
 
 Unchanged 5-double records. Used for: sparse charts, non-uniform spans,
 hold/kinded notes that don't fit group keys, uidSegCount > 8, stack
@@ -218,6 +254,10 @@ worst case is format-1 behavior plus tag-check overhead.
   - `0 < k < count`: **split** — head `k` notes → expire stats; tail
     becomes new RUN `[t0+k·dt, dt, count−k, …, stack0+k·step,
     uid0+k·uidStep]`. Element count stays 1.
+- **REPEAT**: same repeat-granular split as RUN over `R` repeats
+  (`k` whole repeats expire; partial split re-anchors `t0`, `R`, and
+  every uid segment's `uidAtStart += k·uidRepStep`). Judged-band stats
+  multiply the per-repeat group sums by the judged repeat count.
 - Stack sums: literal = scan as today; BLOCK = per-group series sums
   O(G + exc); RUN = one series O(1). **The O(expired) `sdrain` stack-sum
   loop is eliminated for descriptor-covered records.**
@@ -236,12 +276,16 @@ remain **logical note counts** (sum of `count_g`), matching
 
 - **Literal**: identical to today (`raidJudge.addRaw` /
   `raidGLNotes.addNoteRaw`, or sprite path when `lengthMs > 0`/compare).
-- **BLOCK/RUN with `lengthMs == 0` groups**: delivered to the judge as
-  aggregate run(s) — one `RaidNoteJudge.addRunRaw(...)` per group (BLOCK)
-  or per descriptor (RUN), NOT per-note `addRaw`. Judge tallies are
+- **BLOCK/RUN/REPEAT with `lengthMs == 0` groups**: delivered to the
+  judge as aggregate run(s) — one `RaidNoteJudge.addRunRaw(...)` per
+  group per repeat (REPEAT: per (repeat, group) pair at `t0 + r·dt`,
+  uid `+ r·uidRepStep`), NOT per-note `addRaw`. Judge tallies are
   stack-linear (Phase B audit, Q1); representative fields =
   first-of-group `time/data/uid`, `stack` = `min(stackSum, 2e9)` — same
-  approximation contract as today's batch runs.
+  approximation contract as today's batch runs. Aggregation is
+  restricted to auto-judged sides: the controlled human side expands
+  every group per-note because run records inside the may-hit window
+  would be un-hittable.
 - **Groups with `lengthMs > 0` or compare/strict mode**: expand to
   literals at drain time (bounded — decode benchmark §6 of investigation
   doc: ~5 ns/note, 200M notes/s, ~40× headroom over emit rate) and take
@@ -249,8 +293,11 @@ remain **logical note counts** (sum of `count_g`), matching
   semantics intact. Expansion reproduces uid segments and stack
   exceptions **exactly** — materialized records are bit-identical to
   format-1 records.
-- Render-window gate applies to **first-note time** for RUN (straddling
-  runs drain eligible prefix, split like expire). BLOCK atomic.
+- Render-window gate applies to **first-note time** for RUN/REPEAT
+  (straddling runs drain eligible prefix, split like expire). BLOCK
+  atomic; REPEAT is atomic as an element — all repeats are delivered
+  when `t0` enters the window (tail notes land in the judge early,
+  bounded by the logical cap).
 
 ## 6. Judge-side contract
 

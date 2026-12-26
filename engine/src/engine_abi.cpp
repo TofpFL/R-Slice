@@ -502,18 +502,22 @@ size_t notePendCount(const AbiEngine& eng, int side) {
 //   BLOCK :  [-1, timeMs, G, per-group {data, lengthMs, count,
 //             stackMode, stack0, stackStep, excCount,
 //             exc(2*excCount), uidSegCount, uidSegs(3*uidSegCount)}]
+//   BLOCK :  [-1, tMs, G, per-group {data, lengthMs, count, stackMode,
+//             stack0, stackStep, excCount, exc pairs, segCount,
+//             seg triples}]                                       (3+)
 //   RUN   :  [-2, t0, dt, count, data, lengthMs, stack0,
 //             stackStep, uid0, uidStep]                       (10 doubles)
+//   REPEAT:  [-3, t0, dt, R, uidRepStep, G, BLOCK group bytes
+//             verbatim with repeat-0 uid segments]           (6+)
+//             Repeat r sits at t0 + r*dt; every uid is shifted by
+//             r*uidRepStep. Stack encodings are identical per repeat.
 // Field counts are validated so a corrupt stream can't send the walk
 // out of bounds; 0 means "not a valid element".
 
-size_t pendElemSize(const double* p) {
-    if (p[0] >= 0.0) return 5;
-    if (p[0] == -2.0) return 10;
-    if (p[0] != -1.0) return 0;
-    const int64_t G = int64_t(p[2]);
-    if (G < 1 || G > 4096) return 0;
-    size_t off = 3;
+// Walk the per-group section shared by BLOCK (off 3, G at [2]) and
+// REPEAT (off 6, G at [5]). Returns the offset just past the last
+// group, or 0 on a corrupt field.
+size_t pendElemBodySize(const double* p, size_t off, int64_t G) {
     for (int64_t g = 0; g < G; ++g) {
         const double excD = p[off + 6];
         const int64_t exc = int64_t(excD);
@@ -527,20 +531,34 @@ size_t pendElemSize(const double* p) {
     return off;
 }
 
+size_t pendElemSize(const double* p) {
+    if (p[0] >= 0.0) return 5;
+    if (p[0] == -2.0) return 10;
+    size_t off;
+    int64_t G;
+    if (p[0] == -1.0) {
+        G = int64_t(p[2]);
+        off = 3;
+    } else if (p[0] == -3.0) {
+        if (p[3] < 1.0) return 0;
+        G = int64_t(p[5]);
+        off = 6;
+    } else {
+        return 0;
+    }
+    if (G < 1 || G > 4096) return 0;
+    return pendElemBodySize(p, off, G);
+}
+
 // First-note timeMs of the element (literal: tag; BLOCK/RUN: [1]).
 double pendElemTime(const double* p) {
     return p[0] >= 0.0 ? p[0] : p[1];
 }
 
-// Logical notes (physical count — stack multiplicity NOT applied).
-double pendElemLogical(const double* p) {
-    if (p[0] >= 0.0) return 1.0;
-    if (p[0] == -2.0) return p[3];
-    if (p[0] != -1.0) return 0.0;
-    const int64_t G = int64_t(p[2]);
-    if (G < 1 || G > 4096) return 0.0;
+// Logical notes in the shared BLOCK/REPEAT group section (physical
+// count — stack multiplicity NOT applied).
+double pendElemBodyLogical(const double* p, size_t off, int64_t G) {
     double n = 0;
-    size_t off = 3;
     for (int64_t g = 0; g < G; ++g) {
         n += p[off + 2];
         const int64_t exc = int64_t(p[off + 6]);
@@ -548,6 +566,16 @@ double pendElemLogical(const double* p) {
         off += 8 + 2 * size_t(exc) + 3 * size_t(segs);
     }
     return n;
+}
+
+// Logical notes (physical count — stack multiplicity NOT applied).
+double pendElemLogical(const double* p) {
+    if (p[0] >= 0.0) return 1.0;
+    if (p[0] == -2.0) return p[3];
+    if (p[0] == -1.0) return pendElemBodyLogical(p, 3, int64_t(p[2]));
+    if (p[0] == -3.0)
+        return p[3] * pendElemBodyLogical(p, 6, int64_t(p[5]));
+    return 0.0;
 }
 
 bool fmt2Active(const AbiEngine& eng) {
@@ -620,24 +648,15 @@ void consumeElements(AbiEngine& eng, int side, size_t count) {
                   kCompactThreshold * 5);
 }
 
-// Stats for one judged literal/BLOCK element: logical note count,
-// series-evaluated stack sum (spec §3.1.1 — no per-note expansion),
-// and representative (first-record) data/uid fields.
-void pendElemJudgedStats(const double* e, double& logical,
-                         double& stackSum, double& firstData,
-                         double& firstUid) {
-    if (e[0] >= 0.0) {  // literal
-        logical = 1.0;
-        const double s = e[3];
-        stackSum = s > 0 ? s : 1.0;
-        firstData = e[1];
-        firstUid = e[4];
-        return;
-    }
+// Stats for the shared BLOCK/REPEAT group section starting at `off`
+// with `G` groups: logical note count, series-evaluated stack sum
+// (spec §3.1.1 — no per-note expansion), and representative
+// (first-record) data/uid fields of group 0.
+void pendElemBodyStats(const double* e, size_t off, int64_t G,
+                       double& logical, double& stackSum,
+                       double& firstData, double& firstUid) {
     logical = 0;
     stackSum = 0;
-    const int64_t G = int64_t(e[2]);
-    size_t off = 3;
     bool first = true;
     for (int64_t g = 0; g < G; ++g) {
         const double cnt = e[off + 2];
@@ -666,6 +685,24 @@ void pendElemJudgedStats(const double* e, double& logical,
         logical += cnt;
         off = segPos + 1 + 3 * size_t(segs);
     }
+}
+
+// Stats for one judged literal/BLOCK element: logical note count,
+// series-evaluated stack sum (spec §3.1.1 — no per-note expansion),
+// and representative (first-record) data/uid fields.
+void pendElemJudgedStats(const double* e, double& logical,
+                         double& stackSum, double& firstData,
+                         double& firstUid) {
+    if (e[0] >= 0.0) {  // literal
+        logical = 1.0;
+        const double s = e[3];
+        stackSum = s > 0 ? s : 1.0;
+        firstData = e[1];
+        firstUid = e[4];
+        return;
+    }
+    pendElemBodyStats(e, 3, int64_t(e[2]), logical, stackSum,
+                      firstData, firstUid);
 }
 
 // Format-2 pend_expire (spec §4): walk elements from the cursor and
@@ -751,6 +788,72 @@ int32_t pendExpireFmt2(AbiEngine& eng, int side, double songStartMs,
             w[3] = cnt - double(k);
             w[6] = s0 + double(k) * sStep;
             w[8] = u0 + double(k) * uStep;
+            break;
+        }
+        if (e[0] == -3.0) {
+            // REPEAT: R identical BLOCK bodies; repeat r sits at
+            // t0 + r*dt with every uid shifted by r*uStep. Expiry is
+            // repeat-granular like RUN; a partial split re-anchors the
+            // uid segments by k*uStep.
+            const double t0 = e[1], dt = e[2], cnt = e[3], uStep = e[4];
+            const int64_t G = int64_t(e[5]);
+            double repLogical = 0, repStack = 0, fd = 0, fu = 0;
+            pendElemBodyStats(e, 6, G, repLogical, repStack, fd, fu);
+            int64_t k = 0;
+            if (dt > 0)
+                k = int64_t(std::floor((bound - t0) / dt)) + 1;
+            else if (t0 < bound)
+                k = int64_t(cnt);
+            if (k < 0) k = 0;
+            if (k > int64_t(cnt)) k = int64_t(cnt);
+            if (k == 0) break;  // first repeat already >= bound
+            // Judged sub-band: repeats i in [0,k) with
+            // songStart <= t_i < hitWindowStart.
+            int64_t iLo = 0, iHi = k;
+            if (dt > 0) {
+                iLo = int64_t(std::ceil((songStartMs - t0) / dt));
+                iHi = int64_t(std::ceil((hitWindowStartMs - t0) / dt));
+                if (iLo < 0) iLo = 0;
+                if (iHi > k) iHi = k;
+                if (iLo > iHi) iLo = iHi;
+            } else {
+                iLo = 0;
+                iHi = (t0 >= songStartMs && t0 < hitWindowStartMs) ? k : 0;
+            }
+            const int64_t nj = iHi - iLo;
+            if (nj > 0) {
+                if (!haveJudged) {
+                    haveJudged = true;
+                    jFirstT = t0 + double(iLo) * dt;
+                    jFirstData = fd;
+                    jFirstUid = fu + double(iLo) * uStep;
+                }
+                jLastT = t0 + double(iHi - 1) * dt;
+                judgedN += double(nj) * repLogical;
+                judgedStack += double(nj) * repStack;
+            }
+            silentN += (double(k) - double(nj)) * repLogical;
+            droppedLogical += double(k) * repLogical;
+            if (k == int64_t(cnt)) {
+                ++droppedElements;
+                off += sz;
+                continue;
+            }
+            // Split: advance t0/R and shift every segment's uidAtStart
+            // by k*uStep so the surviving repeats decode correctly.
+            double* w = const_cast<double*>(e);
+            w[1] = t0 + double(k) * dt;
+            w[3] = cnt - double(k);
+            const double uidShift = double(k) * uStep;
+            size_t goff = 6;
+            for (int64_t g = 0; g < G; ++g) {
+                const int64_t exc = int64_t(w[goff + 6]);
+                const size_t segPos = goff + 7 + 2 * size_t(exc);
+                const int64_t segs = int64_t(w[segPos]);
+                for (int64_t s = 0; s < segs; ++s)
+                    w[segPos + 1 + 3 * size_t(s) + 1] += uidShift;
+                goff = segPos + 1 + 3 * size_t(segs);
+            }
             break;
         }
         // Literal / BLOCK: atomic — first-note time decides.
@@ -870,8 +973,8 @@ void* gh_engine_open(const char* path, char* err, size_t errLen) {
     eng->pendingNotes.reserve(8192 * 7);
     // Optional tuning knobs (all off by default):
     //   RAID_EVENT_CAP=<events>  total backlog cap (default 2M)
-    //   RAID_CACHE_MB=<MiB>      chunk-LRU memory budget (default 128)
-    //   RAID_DECODES=<n>         concurrent chunk decodes (default 2)
+    //   RAID_CACHE_MB=<MiB>      chunk-LRU memory budget (default 512)
+    //   RAID_DECODES=<n>         concurrent chunk decodes (default 4)
     if (const char* s = std::getenv("RAID_EVENT_CAP")) {
         const unsigned long long v = std::strtoull(s, nullptr, 10);
         if (v) eng->maxBuffered = size_t(v);
@@ -1356,7 +1459,8 @@ int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
         " fed=%lld pend=%zu buf=%zu pos=%zu pump=%.2fms conv=%.2fms"
         " rd=%.1fms em=%.1fms st=%.1fms"
         " leaf=%llu fbA=%llu fbU=%llu fbD=%llu lskip=%llu"
-        " fedstk=%llu bufcap=%zu pcap=%zu cpat=%llu dec=%d pf=%zu lead=%.0fms",
+        " fedstk=%llu bufcap=%zu pcap=%zu cpat=%llu dec=%d pf=%zu lead=%.0fms"
+        " lc=%llu/%llu/%llu sig=%llu/%llu",
         (unsigned long long)hits, (unsigned long long)misses,
         (unsigned long long)decodes, (unsigned long long)bytes,
         (unsigned long long)rd.cachedEvents(),
@@ -1376,7 +1480,12 @@ int32_t gh_engine_cache_stats(void* engine, char* buf, size_t len) {
         eng.maxBuffered, eng.pendingNotes.capacity() / 7,
         (unsigned long long)rd.compiledCacheBytes(),
         rd.decodeSlotsInUse(), eng.stream->prefetchDepth(),
-        eng.lastPrefLeadMs);
+        eng.lastPrefLeadMs,
+        (unsigned long long)es.leafCacheHits.load(),
+        (unsigned long long)es.leafCacheMisses.load(),
+        (unsigned long long)es.leafCacheFb.load(),
+        (unsigned long long)eng.fmt2.spanSigHits,
+        (unsigned long long)eng.fmt2.spanSigSlow);
     return n < 0 || size_t(n) >= len ? -1 : 0;
 }
 

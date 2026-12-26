@@ -53,6 +53,15 @@
 //         (FL clip stacks / back-to-back loops) where the spacing is the
 //         clip pitch, not the pattern's content span.
 //
+//   op 5  affine run (v3+, chunk level only — absolute times):
+//         u32 count
+//         7 field specs in fixed order: timeUs, lengthUs, pitchW (=pitch+1),
+//         lane, attr (side|kind<<1|flags<<2), type, stack. Per field:
+//           u8 mode (0 = CONST, 1 = ARITH), zigzag base, and for ARITH a
+//           zigzag step; decoded value_k = base + k*step. stack decodes with
+//           the literal 0->1 fixup. Fields are range-checked at the AP
+//           endpoints (monotone runs) and times must be non-decreasing.
+//
 // Pattern section payload: u32 count, then per pattern
 // {u64 spanUs, u8 flags (bit0 hasPitch), u32 opsLen, ops[opsLen]} where ops
 // is a u32 opCount followed by ops, then u32 crc32 of the preceding bytes.
@@ -186,6 +195,7 @@ constexpr uint8_t kOpLiteralRel = 1;
 constexpr uint8_t kOpPattern = 2;
 constexpr uint8_t kOpGroup = 3;
 constexpr uint8_t kOpBurst = 4;
+constexpr uint8_t kOpAffine = 5;
 constexpr int kMaxDepth = 8;
 // kMaxChunkExpand lives in raid.hpp so the encoder can enforce it too.
 
@@ -272,6 +282,8 @@ struct Ctx {
     int64_t clipLo = INT64_MIN, clipHi = INT64_MAX;
 };
 
+struct LeafCache;  // defined with the compiled-leaf cache below
+
 struct Env {
     const std::vector<char>* blob = nullptr;   // pattern section payload
     const std::vector<PatternRec>* pats = nullptr;
@@ -283,6 +295,8 @@ struct Env {
     // entries clip by absolute time, which does not shift per repeat).
     // Absolute literals are still rejected dynamically via sawAbsLiteral.
     const std::vector<uint8_t>* uniform = nullptr;
+    // Decoded-leaf cache for emitLeafCachedC (uniform patterns only).
+    LeafCache* leafCache = nullptr;
 };
 // (blob->size() bounds every PatternRec.off + len)
 
@@ -298,6 +312,12 @@ struct EmitOut {
     std::vector<uint64_t>* indices = nullptr;
     uint64_t indexBase = 0;  // added to every emitted index (chunk firstEvent)
     EvalStats* stats = nullptr;  // optional decode-work counters
+    // Optional fused sink: when set, emitOne delivers (event, globalIndex)
+    // here instead of appending to out/indices — the packed-notes miss path
+    // uses it to skip the Event-vector round-trip. Decode errors are fatal
+    // to the pump anyway, so partial delivery before a failure is harmless.
+    void* sinkCtx = nullptr;
+    void (*sink)(void* ctx, const Event& e, uint64_t index) = nullptr;
     // Set when an absolute literal (kOpLiteralAbs) is decoded: those times
     // ignore ctx.timeBase, so they do NOT shift per pattern repeat. The
     // cached-leaf fast path requires uniformly shifting events.
@@ -306,8 +326,10 @@ struct EmitOut {
 
 // Appends one event plus its output-sequence index (when requested).
 inline void emitOne(EmitOut& eo, const Event& e, uint64_t seqIdx) {
+    const uint64_t idx = eo.indexBase + seqIdx;
+    if (eo.sink) { eo.sink(eo.sinkCtx, e, idx); return; }
     eo.out->push_back(e);
-    if (eo.indices) eo.indices->push_back(eo.indexBase + seqIdx);
+    if (eo.indices) eo.indices->push_back(idx);
 }
 
 // Saturating w - s for window arithmetic on int64 bounds (s is a repeat
@@ -332,6 +354,106 @@ bool addTime(int64_t& t, uint64_t d, std::string& err) {
 // Fields decoded from varints/zigzags are bounded so accumulated pattern
 // transforms cannot overflow int64 even with deep nesting.
 constexpr int64_t kFieldBound = int64_t(1) << 40;
+
+// ------------------------------------------------------------ affine ops --
+// Op-5 field order on the wire (see the op-5 comment above). pitchW is the
+// wire domain pitch+1 (literal ops store the same transform); stack uses
+// the decoded (post 0->1 fixup) domain so encoder and decoder agree.
+constexpr int kAffFields = 7;
+enum AffField : int {
+    kAffTime = 0, kAffLen, kAffPitch, kAffLane, kAffAttr, kAffType, kAffStack
+};
+
+// One affine run's per-field encoding: value_k = base + k*step. step == 0
+// is stored as CONST on the wire (mode 0).
+struct AffineSpec {
+    int64_t base[kAffFields] = {};
+    int64_t step[kAffFields] = {};
+};
+
+inline int64_t affField(const Event& e, int f) {
+    switch (f) {
+        case kAffTime:  return e.timeUs;
+        case kAffLen:   return e.lengthUs;
+        case kAffPitch: return int64_t(e.pitch) + 1;
+        case kAffLane:  return e.lane;
+        case kAffAttr:  return int64_t(e.side) | (int64_t(e.kind) << 1) |
+                               (int64_t(e.flags) << 2);
+        case kAffType:  return e.type;
+        default:        return e.stack ? e.stack : 1;
+    }
+}
+
+// Inclusive [lo,hi] endpoint range a field's AP values must stay inside.
+// APs are monotone, so checking both endpoints covers every intermediate.
+inline bool affRangeOk(int f, int64_t lo, int64_t hi) {
+    switch (f) {
+        case kAffTime:  return lo >= 0;                    // hi <= INT64_MAX
+        case kAffLen:   return lo >= 0 && hi <= 0xFFFFFFFFll;
+        case kAffPitch: return lo >= 0 && hi <= 0x10000000ll;
+        case kAffLane:  return lo >= 0 && hi <= 255;
+        case kAffAttr:  return lo >= 0 && hi <= 0x3FF;
+        case kAffType:  return lo >= 0 && hi <= 0xFFFF;
+        default:        return lo >= 0 && hi <= 0xFFFF;    // stack
+    }
+}
+
+// Reads the 7 field specs of an op-5 payload (count already consumed).
+bool readAffineSpec(Cur& cur, AffineSpec& s, std::string& err) {
+    for (int f = 0; f < kAffFields; ++f) {
+        const uint8_t mode = cur.u8();
+        if (!cur.ok || (mode != 0 && mode != 1)) {
+            err = "bad affine field mode";
+            return false;
+        }
+        s.base[f] = cur.zig();
+        s.step[f] = 0;
+        if (mode == 1) s.step[f] = cur.zig();
+        if (!cur.ok || s.base[f] < -kFieldBound || s.base[f] > kFieldBound ||
+            s.step[f] < -kFieldBound || s.step[f] > kFieldBound) {
+            err = "affine field out of range";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Endpoint validation shared by emitAffine and walkAffine: every field's
+// AP must land inside its wire range, and times must be non-decreasing.
+// n <= kMaxChunkExpand and |base|,|step| <= kFieldBound keep every product
+// below 2^63.
+bool validateAffineSpec(const AffineSpec& s, uint32_t n, std::string& err) {
+    const int64_t span = int64_t(n - 1);
+    for (int f = 0; f < kAffFields; ++f) {
+        const int64_t v0 = s.base[f];
+        const int64_t v1 = s.base[f] + span * s.step[f];
+        if (f == kAffTime && v1 < v0) { err = "affine time goes backwards"; return false; }
+        if (!affRangeOk(f, std::min(v0, v1), std::max(v0, v1))) {
+            err = "affine field out of range";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Op-5 affine run covering events [runStart+offset, runStart+offset+n) of
+// the detected run described by s (bases are re-anchored per piece so chunk
+// packing can split runs at room boundaries).
+void writeAffineOp(Buf& b, const AffineSpec& s, uint32_t offset, uint32_t n) {
+    b.u8(kOpAffine);
+    b.u32(n);
+    for (int f = 0; f < kAffFields; ++f) {
+        const int64_t base = s.base[f] + int64_t(offset) * s.step[f];
+        if (s.step[f] == 0) {
+            b.u8(0);
+            b.zig(base);
+        } else {
+            b.u8(1);
+            b.zig(base);
+            b.zig(s.step[f]);
+        }
+    }
+}
 
 bool emitLiteral(Cur& cur, bool relative, const PatternRec* pat, const Ctx& ctx,
                  EmitOut& eo, std::string& err) {
@@ -625,6 +747,70 @@ int emitLeafCached(const Env& env, const PatternRec& child, int64_t unit,
     return leafTail(pat, absLit, unit, reps, ctx, eo, err);
 }
 
+// First index k in [0,n) whose affine time t0 + k*d is >= bound (d >= 0 is
+// enforced by validateAffineSpec). Equivalent to the count of events with
+// timeUs < bound; used to resolve clip/playback windows in O(1).
+uint32_t affTimeGE(const AffineSpec& s, uint32_t n, int64_t bound) {
+    const int64_t t0 = s.base[kAffTime];
+    const int64_t d = s.step[kAffTime];
+    if (d == 0) return t0 >= bound ? 0 : n;
+    const int64_t diff = satSub(bound, t0);
+    const int64_t c = ceilDiv64(diff, d);
+    if (c <= 0) return 0;
+    if (c >= int64_t(n)) return n;
+    return uint32_t(c);
+}
+
+// Decodes an op-5 affine run (chunk level only — absolute times, no pattern
+// transforms). Window/clip resolution is arithmetic on the time AP, so a
+// huge run costs O(emitted) not O(count).
+bool emitAffine(Cur& cur, const Ctx& ctx, EmitOut& eo, std::string& err) {
+    const uint32_t n = uint32_t(cur.u32());
+    if (!cur.ok || n == 0 || n > uint32_t(kMaxChunkExpand)) {
+        err = "bad affine count";
+        return false;
+    }
+    AffineSpec s;
+    if (!readAffineSpec(cur, s, err)) return false;
+    if (!validateAffineSpec(s, n, err)) return false;
+    // Clip-kept events form the contiguous index range [cLo,cHi); the
+    // playback window intersects it arithmetically.
+    const uint32_t cLo = affTimeGE(s, n, ctx.clipLo);
+    const uint32_t cHi = affTimeGE(s, n, ctx.clipHi);
+    const uint64_t kept = uint64_t(cHi - cLo);
+    if (eo.produced + kept > eo.limit) {
+        err = "chunk expands beyond its declared size";
+        return false;
+    }
+    const uint32_t qLo = affTimeGE(s, n, eo.qLo);
+    const uint32_t qHi = affTimeGE(s, n, eo.qHi);
+    const uint32_t eLo = std::max(cLo, qLo);
+    const uint32_t eHi = std::min(cHi, qHi);
+    if (eHi <= eLo) { eo.produced += kept; return true; }
+    const uint64_t seqBase = eo.produced;
+    int64_t val[kAffFields];
+    for (int f = 0; f < kAffFields; ++f)
+        val[f] = s.base[f] + int64_t(eLo) * s.step[f];
+    for (uint32_t k = eLo; k < eHi; ++k) {
+        Event e;
+        e.timeUs = val[kAffTime];
+        e.lengthUs = uint32_t(val[kAffLen]);
+        e.pitch = int32_t(val[kAffPitch] - 1);
+        e.lane = uint8_t(val[kAffLane]);
+        const int64_t a = val[kAffAttr];
+        e.side = uint8_t(a & 1);
+        e.kind = uint8_t((a >> 1) & 1);
+        e.flags = uint8_t((a >> 2) & 0xFF);
+        e.type = uint16_t(val[kAffType]);
+        e.stack = uint16_t(val[kAffStack]);
+        if (e.stack == 0) e.stack = 1;
+        emitOne(eo, e, seqBase + uint64_t(k - cLo));
+        for (int f = 0; f < kAffFields; ++f) val[f] += s.step[f];
+    }
+    eo.produced += kept;
+    return true;
+}
+
 bool emitOps(Cur& cur, const Env& env, const PatternRec* pat, const Ctx& ctx,
              int depth, EmitOut& eo, std::string& err) {
     if (depth > kMaxDepth) { err = "pattern nesting too deep"; return false; }
@@ -639,6 +825,9 @@ bool emitOps(Cur& cur, const Env& env, const PatternRec* pat, const Ctx& ctx,
         } else if (kind == kOpLiteralRel) {
             if (!pat) { err = "relative literal outside a pattern"; return false; }
             if (!emitLiteral(cur, true, pat, ctx, eo, err)) return false;
+        } else if (kind == kOpAffine) {
+            if (pat) { err = "affine op inside pattern"; return false; }
+            if (!emitAffine(cur, ctx, eo, err)) return false;
         } else if (kind == kOpPattern) {
             uint32_t pid = uint32_t(cur.u32());
             uint32_t reps = uint32_t(cur.u32());
@@ -1094,12 +1283,345 @@ bool emitLiteralC(const COp& op, const CLitEvent* evs, const PatternRec* pat,
     return true;
 }
 
+// ------------------------------------- decoded-leaf cache (emit path) ---
+// A uniform leaf pattern's expansion is affine in exactly three per-call
+// transforms (ctx.timeBase+anchor, ctx.pitchBase+pitchDelta,
+// ctx.laneBase+laneDelta); everything else is fixed by the pattern
+// definition. emitLeafCachedC used to re-run the full op decode for every
+// instance — millions of times on instance-dense charts. Instead we collect
+// each leaf's expansion ONCE into transform-free LeafEv records and let
+// leafTailLE apply the transforms arithmetically, exactly like leafTail
+// already does for the repeat stride.
+//
+// LeafEv fields carry only the pattern-INTERNAL transform chain (nested
+// instance anchors/repeat shifts and pitch/lane deltas accumulated from 0);
+// the top-level instance transform is applied per call. Any collection
+// anomaly marks the entry Fallback and the caller runs the legacy decode —
+// the cache can only fail to optimize, never change semantics.
+struct LeafEv {
+    int64_t timeUs;     // internal anchor chain + literal localUs
+    int64_t pitchRaw;   // internal pitch chain + raw pitch, or kLeafNoPitch
+    int64_t laneRaw;    // internal lane chain + raw lane
+    uint32_t lengthUs;
+    uint16_t attr;      // raw attr (side | kind<<1 | flags<<2)
+    uint16_t type;
+    uint16_t stack;     // post 0->1 fixup, same as CLitEvent
+};
+constexpr int64_t kLeafNoPitch = INT64_MIN;
+
+struct LeafEntry {
+    enum State : uint8_t { Good, Fallback } state = Good;
+    bool hasPitch = false;          // any event carries a pitch transform
+    int64_t pitchMin = 0, pitchMax = 0;   // over non-sentinel pitchRaw
+    int64_t laneMin = INT64_MAX, laneMax = INT64_MIN;
+    std::vector<LeafEv> evs;
+};
+
+struct LeafCache {
+    std::mutex mu;
+    std::unordered_map<uint32_t, std::shared_ptr<LeafEntry>> map;
+    uint64_t bytes = 0;
+    static constexpr uint64_t kBudget = uint64_t(1) << 29;  // 512 MiB
+};
+
+// Appends the transform-free expansion of one compiled pattern instance
+// into ent.evs. aAcc/pAcc/lAcc carry the pattern-internal transform chain
+// (nested instance anchors, repeat shifts, pitch/lane deltas); the
+// top-level instance transform is NOT included — it varies per call.
+// Returns with ent.state == Fallback on any anomaly.
+bool collectLeafC(const Env& env, const CEnv& ce,
+                  const PatternRec& pat, const CPattern& cp,
+                  int64_t aAcc, int64_t pAcc, int64_t lAcc,
+                  LeafEntry& ent, uint64_t& produced, int depth,
+                  std::unordered_map<uint32_t, std::unique_ptr<CPattern>>& localCp) {
+    if (depth > kMaxDepth) { ent.state = LeafEntry::Fallback; return true; }
+    for (const COp& op : cp.ops) {
+        if (op.kind == kOpLiteralRel) {
+            const CLitEvent* ev = cp.lit.data() + op.a;
+            const bool hp = pat.hasPitch;
+            ent.evs.reserve(ent.evs.size() + op.b);
+            for (uint32_t k = 0; k < op.b; ++k) {
+                LeafEv d;
+                d.timeUs = aAcc + ev[k].localUs;
+                d.pitchRaw = hp ? pAcc + ev[k].pitchRaw : kLeafNoPitch;
+                d.laneRaw = lAcc + ev[k].laneRaw;
+                d.lengthUs = ev[k].lengthUs;
+                d.attr = ev[k].attr;
+                d.type = ev[k].type;
+                d.stack = ev[k].stack;
+                ent.evs.push_back(d);
+                if (hp) {
+                    ent.hasPitch = true;
+                    if (d.pitchRaw < ent.pitchMin) ent.pitchMin = d.pitchRaw;
+                    if (d.pitchRaw > ent.pitchMax) ent.pitchMax = d.pitchRaw;
+                }
+                if (d.laneRaw < ent.laneMin) ent.laneMin = d.laneRaw;
+                if (d.laneRaw > ent.laneMax) ent.laneMax = d.laneRaw;
+            }
+            produced += op.b;
+            if (produced > kMaxChunkExpand) {
+                ent.state = LeafEntry::Fallback;
+                return true;
+            }
+        } else if (op.kind == kOpLiteralAbs) {
+            // Absolute columns do not shift with the repeat stride — same
+            // rejection the reference decoder applies via sawAbsLiteral.
+            ent.state = LeafEntry::Fallback;
+            return true;
+        } else if (op.kind == kOpPattern || op.kind == kOpBurst) {
+            const uint32_t cpid = op.a, reps = op.b;
+            if (!env.pats || cpid >= env.pats->size()) {
+                ent.state = LeafEntry::Fallback;
+                return true;
+            }
+            const PatternRec& child = (*env.pats)[cpid];
+            const CPattern* ccp = compChild(ce, cpid);
+            if (!ccp) {
+                // Not in the shared compiled cache — compile into a
+                // build-local map so collection still works (and stays
+                // read-only with respect to cpat_).
+                auto it = localCp.find(cpid);
+                if (it == localCp.end()) {
+                    auto owned = std::make_unique<CPattern>();
+                    Cur cc2{env.blob->data() + child.off,
+                            env.blob->data() + child.off + child.len};
+                    std::string cerr;
+                    if (!compileOps(cc2, *owned, cerr)) {
+                        ent.state = LeafEntry::Fallback;
+                        return true;
+                    }
+                    ccp = owned.get();
+                    localCp.emplace(cpid, std::move(owned));
+                } else {
+                    ccp = it->second.get();
+                }
+            }
+            const int64_t stride =
+                op.kind == kOpBurst ? op.w : int64_t(child.spanUs);
+            for (uint32_t r = 0; r < reps; ++r) {
+                collectLeafC(env, ce, child, *ccp,
+                             aAcc + op.x + int64_t(r) * stride,
+                             pAcc + op.y, lAcc + op.z,
+                             ent, produced, depth + 1, localCp);
+                if (ent.state == LeafEntry::Fallback) return true;
+            }
+        } else {
+            // kOpGroup (and anything unknown): uniform patterns never
+            // contain groups, but stay conservative regardless.
+            ent.state = LeafEntry::Fallback;
+            return true;
+        }
+    }
+    return true;
+}
+
+void buildLeafEntry(const Env& env, const CEnv& ce, uint32_t pid,
+                    const PatternRec& child, const CPattern& cc,
+                    LeafEntry& ent, int depth) {
+    std::unordered_map<uint32_t, std::unique_ptr<CPattern>> localCp;
+    uint64_t produced = 0;
+    collectLeafC(env, ce, child, cc, 0, 0, 0, ent, produced, depth + 1,
+                 localCp);
+    if (ent.state == LeafEntry::Fallback) return;
+    // leafTail binary-searches the event list — require sorted times.
+    for (size_t i = 1; i < ent.evs.size(); ++i)
+        if (ent.evs[i].timeUs < ent.evs[i - 1].timeUs) {
+            ent.state = LeafEntry::Fallback;
+            return;
+        }
+    (void)pid;
+}
+
+std::shared_ptr<LeafEntry> leafCacheGet(const Env& env, const CEnv& ce,
+                                        uint32_t pid, const PatternRec& child,
+                                        const CPattern& cc, int depth,
+                                        EvalStats* stats) {
+    LeafCache& lc = *env.leafCache;
+    {
+        std::lock_guard<std::mutex> lk(lc.mu);
+        auto it = lc.map.find(pid);
+        if (it != lc.map.end()) {
+            if (stats) ++stats->leafCacheHits;
+            return it->second;
+        }
+    }
+    if (stats) ++stats->leafCacheMisses;
+    auto ent = std::make_shared<LeafEntry>();
+    buildLeafEntry(env, ce, pid, child, cc, *ent, depth);
+    if (stats && ent->state == LeafEntry::Fallback) ++stats->leafCacheFb;
+    const size_t bytes = sizeof(LeafEntry) + ent->evs.size() * sizeof(LeafEv);
+    {
+        std::lock_guard<std::mutex> lk(lc.mu);
+        auto it = lc.map.find(pid);
+        if (it != lc.map.end()) return it->second;  // raced insert
+        if (lc.bytes + bytes <= LeafCache::kBudget) {
+            lc.map.emplace(pid, ent);
+            lc.bytes += bytes;
+        }
+    }
+    return ent;
+}
+
+// leafTail variant over a cached transform-free LeafEntry. baseUs /
+// pitchAdd / laneAdd are the per-call transforms (ctx.timeBase+anchor,
+// ctx.pitchBase+pitchDelta, ctx.laneBase+laneDelta). Entry times compare in
+// local space, so each repeat's window bounds shift by effBase =
+// baseUs + r*unit — the same arithmetic leafTail applies to pat.timeUs.
+int leafTailLE(const LeafEntry& le, int64_t unit, uint32_t reps,
+               int64_t baseUs, int64_t pitchAdd, int64_t laneAdd,
+               const Ctx& ctx, EmitOut& eo, std::string& err) {
+    const std::vector<LeafEv>& pat = le.evs;
+    if (eo.stats) ++eo.stats->leafInstances;
+    if (pat.empty()) return 0;
+    // Per-call transform validation — the bounds emitLiteralC checks per
+    // instance, evaluated once via the entry's raw min/max. Order mirrors
+    // the reference: negative time, overflow, pitch, lane.
+    if (baseUs + pat.front().timeUs < 0) {
+        err = "negative event time";
+        return -1;
+    }
+    if (baseUs > 0 && pat.back().timeUs > INT64_MAX - baseUs) {
+        err = "time overflow";
+        return -1;
+    }
+    if (le.hasPitch &&
+        (pitchAdd + le.pitchMin < -1 || pitchAdd + le.pitchMax > 0x0FFFFFFF)) {
+        err = "pitch out of range";
+        return -1;
+    }
+    if (laneAdd + le.laneMin < 0 || laneAdd + le.laneMax > 255) {
+        err = "lane out of range";
+        return -1;
+    }
+    auto cmp = [](const LeafEv& e, int64_t v) { return e.timeUs < v; };
+
+    auto runRepeat = [&](uint32_t r) -> int {
+        const int64_t shift = int64_t(r) * unit;
+        const int64_t effBase = baseUs + shift;
+        if (pat.front().timeUs + effBase < 0) {
+            err = "negative event time";
+            return -1;
+        }
+        const int64_t kLo = satSub(ctx.clipLo, effBase);
+        const int64_t kHi = satSub(ctx.clipHi, effBase);
+        const int64_t qLo = satSub(eo.qLo, effBase);
+        const int64_t qHi = satSub(eo.qHi, effBase);
+        auto first = std::lower_bound(pat.begin(), pat.end(), kLo, cmp);
+        auto last  = std::lower_bound(pat.begin(), pat.end(), kHi, cmp);
+        const uint64_t kept = uint64_t(last - first);
+        if (eo.produced + kept > eo.limit) {
+            err = "chunk expands beyond its declared size";
+            return -1;
+        }
+        const uint64_t repBase = eo.produced;
+        if (kept && qLo < qHi) {
+            auto qf = std::lower_bound(first, last, qLo, cmp);
+            auto ql = std::lower_bound(first, last, qHi, cmp);
+            for (auto it = qf; it != ql; ++it) {
+                const LeafEv& ev = *it;
+                Event e;
+                e.timeUs = ev.timeUs + effBase;
+                e.lengthUs = ev.lengthUs;
+                e.pitch = ev.pitchRaw == kLeafNoPitch
+                    ? -1 : int32_t(pitchAdd + ev.pitchRaw);
+                e.lane = uint8_t(laneAdd + ev.laneRaw);
+                e.side = uint8_t(ev.attr & 1);
+                e.kind = uint8_t((ev.attr >> 1) & 1);
+                e.flags = uint8_t((ev.attr >> 2) & 0xFF);
+                e.type = ev.type;
+                e.stack = ev.stack;
+                emitOne(eo, e, repBase + uint64_t(it - first));
+            }
+        }
+        eo.produced += kept;
+        return 0;
+    };
+
+    if (unit > 0 && reps > 0) {
+        const int64_t L = int64_t(pat.size());
+        const int64_t effFront = baseUs + pat.front().timeUs;
+        const int64_t effBack  = baseUs + pat.back().timeUs;
+        const int64_t eLo = ceilDiv64(satSub(eo.qLo, effBack), unit);
+        const int64_t eHi = satInc(floorDiv64(satSub(satSub(eo.qHi, 1),
+                                                       effFront), unit));
+        const int64_t cLo = ceilDiv64(satSub(ctx.clipLo, effBack), unit);
+        const int64_t cHi = satInc(floorDiv64(satSub(satSub(ctx.clipHi, 1),
+                                                       effFront), unit));
+        auto clampR = [&](int64_t v) -> int64_t {
+            if (v < 0) return 0;
+            if (v > int64_t(reps)) return int64_t(reps);
+            return v;
+        };
+        const int64_t rLo = clampR(eLo > cLo ? eLo : cLo);
+        int64_t rHi = clampR(eHi < cHi ? eHi : cHi);
+        if (rHi < rLo) rHi = rLo;
+
+        auto keptSum = [&](int64_t a, int64_t b) -> uint64_t {
+            if (b <= a || L == 0) return 0;
+            if (ctx.clipLo == INT64_MIN && ctx.clipHi == INT64_MAX)
+                return uint64_t(b - a) * uint64_t(L);
+            uint64_t sum = 0;
+            for (const LeafEv& ev : pat) {
+                const int64_t effT = baseUs + ev.timeUs;
+                const int64_t lo = ceilDiv64(satSub(ctx.clipLo, effT), unit);
+                const int64_t hi = ceilDiv64(satSub(ctx.clipHi, effT), unit);
+                const int64_t l = lo > a ? lo : a;
+                const int64_t h = hi < b ? hi : b;
+                if (h > l) sum += uint64_t(h - l);
+            }
+            return sum;
+        };
+
+        uint64_t skipped = keptSum(0, rLo);
+        if (eo.produced + skipped > eo.limit) {
+            err = "chunk expands beyond its declared size";
+            return -1;
+        }
+        eo.produced += skipped;
+        for (int64_t r = rLo; r < rHi; ++r) {
+            if (runRepeat(uint32_t(r)) < 0) return -1;
+            if (eo.stats) ++eo.stats->repeatsIterated;
+        }
+        skipped = keptSum(rHi, reps);
+        if (eo.produced + skipped > eo.limit) {
+            err = "chunk expands beyond its declared size";
+            return -1;
+        }
+        eo.produced += skipped;
+        if (eo.stats) eo.stats->repeatsSkipped += uint64_t(rLo) + uint64_t(reps - rHi);
+        return 0;
+    }
+
+    for (uint32_t r = 0; r < reps; ++r) {
+        if (runRepeat(r) < 0) return -1;
+        if (eo.stats) ++eo.stats->repeatsIterated;
+    }
+    return 0;
+}
+
 // Compiled leaf fast path: identical contract to emitLeafCached, but the
 // child's ops come from the compiled cache instead of re-parsing the blob.
-int emitLeafCachedC(const CEnv& ce, const PatternRec& child, const CPattern& cc,
-                    int64_t unit, uint32_t reps, int64_t anchor,
-                    int64_t pitchDelta, int64_t laneDelta, const Ctx& ctx,
-                    int depth, EmitOut& eo, std::string& err) {
+int emitLeafCachedC(const CEnv& ce, uint32_t pid, const PatternRec& child,
+                    const CPattern& cc, int64_t unit, uint32_t reps,
+                    int64_t anchor, int64_t pitchDelta, int64_t laneDelta,
+                    const Ctx& ctx, int depth, EmitOut& eo, std::string& err) {
+    static const bool noLeafCache = [] {
+        const char* s = ::getenv("RAID_NO_LEAF_CACHE");
+        return s && s[0] == '1';
+    }();
+    if (ce.env->leafCache && !noLeafCache) {
+        std::shared_ptr<LeafEntry> ent =
+            leafCacheGet(*ce.env, ce, pid, child, cc, depth, eo.stats);
+        if (ent->state == LeafEntry::Good) {
+            return leafTailLE(*ent, unit, reps,
+                              ctx.timeBase + anchor,
+                              ctx.pitchBase + pitchDelta,
+                              ctx.laneBase + laneDelta,
+                              ctx, eo, err);
+        }
+        // Fallback entries take the legacy decode below — identical
+        // semantics, just without the cache win.
+    }
     std::vector<Event> pat;
     bool absLit = false;
     {
@@ -1144,7 +1666,7 @@ int tryLeafC(const CEnv& ce, uint32_t pid, const PatternRec& child,
         return 1;
     }
     const int rc = cc
-        ? emitLeafCachedC(ce, child, *cc, unit, reps, anchor, pitchDelta,
+        ? emitLeafCachedC(ce, pid, child, *cc, unit, reps, anchor, pitchDelta,
                           laneDelta, ctx, depth, eo, err)
         : emitLeafCached(*ce.env, child, unit, reps, anchor, pitchDelta,
                          laneDelta, ctx, depth, eo, err);
@@ -1480,6 +2002,38 @@ bool walkLiteral(Cur& cur, bool relative, const Ctx& ctx, WalkOut& wo,
     return true;
 }
 
+// Op-log walk for op-5 affine runs: same parse/validation as emitAffine,
+// clip-kept count resolved arithmetically on the time AP.
+bool walkAffine(Cur& cur, const Ctx& ctx, WalkOut& wo, bool emit,
+                std::string& err) {
+    const uint32_t n = uint32_t(cur.u32());
+    if (!cur.ok || n == 0 || n > uint32_t(kMaxChunkExpand)) {
+        err = "bad affine count";
+        return false;
+    }
+    AffineSpec s;
+    if (!readAffineSpec(cur, s, err)) return false;
+    if (!validateAffineSpec(s, n, err)) return false;
+    const uint32_t cLo = affTimeGE(s, n, ctx.clipLo);
+    const uint32_t cHi = affTimeGE(s, n, ctx.clipHi);
+    const uint64_t kept = uint64_t(cHi - cLo);
+    if (wo.produced + kept > wo.limit) {
+        err = "chunk expands beyond its declared size";
+        return false;
+    }
+    if (emit && kept) {
+        const int64_t t0 = s.base[kAffTime], d = s.step[kAffTime];
+        Reader::OpSegment seg;
+        seg.startUs = t0 + int64_t(cLo) * d;
+        seg.endUs = t0 + int64_t(cHi - 1) * d;
+        seg.chunk = wo.chunk;
+        seg.kind = 0; seg.count = uint32_t(kept);
+        wo.segs->push_back(seg);
+    }
+    wo.produced += kept;
+    return true;
+}
+
 // `emit` is false while walking inside a leaf pattern instance: events are
 // still counted (produced/visits bounds apply) but no segments are
 // recorded, so a pattern's own literal content doesn't double-cover the
@@ -1498,6 +2052,9 @@ bool walkOps(Cur& cur, const Env& env, const Ctx& ctx, int depth,
         } else if (kind == kOpLiteralRel) {
             if (depth == 0) { err = "relative literal outside a pattern"; return false; }
             if (!walkLiteral(cur, true, ctx, wo, emit, err)) return false;
+        } else if (kind == kOpAffine) {
+            if (depth != 0) { err = "affine op inside pattern"; return false; }
+            if (!walkAffine(cur, ctx, wo, emit, err)) return false;
         } else if (kind == kOpPattern) {
             uint32_t pid = uint32_t(cur.u32());
             uint32_t reps = uint32_t(cur.u32());
@@ -1739,9 +2296,10 @@ uint64_t hashSigs(const std::vector<Event>& e, size_t i, int count) {
 struct Plan {
     size_t evStart = 0;
     uint32_t evCount = 0;    // expanded events covered
-    int32_t patId = -1;      // >= 0: pattern instance
+    int32_t patId = -1;      // >= 0: pattern instance; -2: affine run
     uint32_t repCount = 0;   // pattern instances of patLen events each
     uint32_t patLen = 0;
+    uint32_t affId = 0;      // affine runs: index into affDescs
 };
 
 struct Tmpl {
@@ -1760,34 +2318,45 @@ struct ChunkOut {
 };
 
 // Compresses chunk payloads + meta + pattern section and writes the whole
-// Returns true if a sealed chunk payload (u32 opCount + ops + u64 expanded)
-// contains op kinds introduced in format v2 (group/burst). Used to pick the
-// lowest format version that can express the file, so v1-only content stays
-// readable by older builds.
-bool payloadHasV2Ops(const std::vector<char>& p) {
-    if (p.size() < 12) return false;
+// Minimum format version a sealed chunk payload requires: 3 when it uses
+// affine (op-5) runs, 2 for group/burst ops, 1 otherwise, 0 when the op
+// stream cannot be parsed (the decoder will report the real error).
+uint32_t payloadMinVersion(const std::vector<char>& p) {
+    if (p.size() < 12) return 0;
     Cur cur{p.data(), p.data() + p.size()};
     const uint32_t opCount = uint32_t(cur.u32());
     const char* opsEnd = p.data() + p.size() - 8;  // expanded-count trailer
+    uint32_t need = kMinVersion;
     for (uint32_t o = 0; o < opCount; ++o) {
-        if (!cur.ok || cur.p >= opsEnd) return false;
+        if (!cur.ok || cur.p >= opsEnd) return 0;
         const uint8_t kind = cur.u8();
         if (kind == kOpLiteralAbs || kind == kOpLiteralRel) {
             const uint32_t n = uint32_t(cur.u32());
+            if (!cur.ok || n == 0 || n > (1u << 24)) return 0;
             // 7 varint columns of n events: time, length, pitch, lane,
             // attr, type, stack.
             for (uint32_t k = 0; k < n * 7u; ++k) (void)cur.var();
+        } else if (kind == kOpAffine) {
+            const uint32_t n = uint32_t(cur.u32());
+            if (!cur.ok || n == 0 || n > uint32_t(kMaxChunkExpand)) return 0;
+            for (int f = 0; f < kAffFields; ++f) {
+                const uint8_t mode = cur.u8();
+                if (!cur.ok || (mode != 0 && mode != 1)) return 0;
+                (void)cur.var();                    // base (zigzag == varint)
+                if (mode == 1) (void)cur.var();     // step
+            }
+            return 3;  // affine ops need v3; nothing later can lower that
         } else if (kind == kOpPattern) {
             (void)cur.u32(); (void)cur.u32();
             for (int i = 0; i < 3; ++i) (void)cur.var();
         } else if (kind == kOpBurst || kind == kOpGroup) {
-            return true;
+            need = 2;
         } else {
-            return false;
+            return 0;
         }
-        if (!cur.ok || cur.p > opsEnd) return false;
+        if (!cur.ok || cur.p > opsEnd) return 0;
     }
-    return false;
+    return need;
 }
 
 // .raid file (header, index, sections, chunks). Shared by writeRaid and the
@@ -1868,8 +2437,13 @@ bool writeRaidDone(const std::string& path, const std::vector<char>& patSection,
     // Emit the lowest version that expresses this file: v1 when no chunk
     // uses group/burst ops, v2 otherwise.
     uint32_t outVersion = kMinVersion;
-    for (const ChunkOut& c : chunks)
-        if (payloadHasV2Ops(c.payload.b)) { outVersion = kVersion; break; }
+    for (const ChunkOut& c : chunks) {
+        const uint32_t need = payloadMinVersion(c.payload.b);
+        if (need > outVersion) {
+            outVersion = need;
+            if (outVersion >= kVersion) break;
+        }
+    }
 
     Buf hdr;
     hdr.raw(kMagic, 4);
@@ -1944,11 +2518,13 @@ bool writeRaidDone(const std::string& path, const std::vector<char>& patSection,
 // ------------------------------------------------------------ public API ---
 
 // Minimum format version that can express a sealed chunk payload
-// (u32 opCount + ops + u64 expanded trailer): 2 when it uses group/burst
-// ops, 1 otherwise. Used by writeRaidDone and by `raid_engine upgrade` to
-// re-stamp mislabeled files losslessly.
+// (u32 opCount + ops + u64 expanded trailer): 3 for affine runs, 2 for
+// group/burst ops, 1 otherwise (0/unparseable also reports 1 — the decoder
+// reports the real error). Used by writeRaidDone and by
+// `raid_engine upgrade` to re-stamp mislabeled files losslessly.
 uint32_t chunkPayloadVersion(const std::vector<char>& payload) {
-    return payloadHasV2Ops(payload) ? kVersion : kMinVersion;
+    const uint32_t v = payloadMinVersion(payload);
+    return v ? v : kMinVersion;
 }
 
 bool isRaidFile(const std::string& path) {
@@ -2074,6 +2650,30 @@ bool embedAssets(const std::string& path,
     return true;
 }
 
+// Encoder-side acceptance check for an affine run events[i, i+L): the spec
+// must satisfy the decoder's endpoint rules AND reproduce every event field
+// exactly (guards any kink-math edge case). L <= kMaxChunkExpand and the
+// kFieldBound checks keep every product below 2^63.
+bool affineRunValid(const std::vector<Event>& ev, size_t i, size_t L,
+                    const AffineSpec& s) {
+    if (L < 2 || L > uint64_t(kMaxChunkExpand)) return false;
+    const int64_t span = int64_t(L - 1);
+    for (int f = 0; f < kAffFields; ++f) {
+        if (s.base[f] > kFieldBound || s.base[f] < -kFieldBound ||
+            s.step[f] > kFieldBound || s.step[f] < -kFieldBound)
+            return false;
+        const int64_t v0 = s.base[f];
+        const int64_t v1 = s.base[f] + span * s.step[f];
+        if (f == kAffTime && v1 < v0) return false;
+        if (!affRangeOk(f, std::min(v0, v1), std::max(v0, v1))) return false;
+    }
+    for (size_t k = 0; k < L; ++k)
+        for (int f = 0; f < kAffFields; ++f)
+            if (affField(ev[i + k], f) != s.base[f] + int64_t(k) * s.step[f])
+                return false;
+    return true;
+}
+
 bool writeRaid(const std::string& path, const std::vector<Event>& events,
                std::string_view metaJson, const EncodeOptions& opt,
                Info* statsOut, std::string& err) {
@@ -2083,7 +2683,8 @@ bool writeRaid(const std::string& path, const std::vector<Event>& events,
     if (opt.chunkEvents == 0 || opt.chunkEvents > uint32_t(kMaxChunkExpand) ||
         opt.minPattern < 2 || opt.maxPattern < opt.minPattern ||
         opt.maxPattern > uint32_t(kMaxChunkExpand) ||
-        opt.compressLevel < 1 || opt.compressLevel > 10) {
+        opt.compressLevel < 1 || opt.compressLevel > 10 ||
+        opt.minAffine < 2) {
         err = "invalid encode options";
         return false;
     }
@@ -2255,6 +2856,114 @@ bool writeRaid(const std::string& path, const std::vector<Event>& events,
         patSection = std::move(pb.b);
     }
 
+    // ---- affine-run extraction (opt.affine -> v3 op 5) --------------------
+    // Literal plans are rescanned for runs where every wire field is a
+    // constant or arithmetic progression; each becomes an op-5 affine run.
+    // "Kink" bitsets mark indices where a field's first difference changes
+    // (second difference != 0) — the furthest an AP can reach from any start.
+    std::vector<AffineSpec> affDescs;
+    uint64_t affineEvents = 0;
+    if (opt.affine && n) {
+        const size_t nWords = (n + 63) >> 6;
+        std::vector<std::vector<uint64_t>> kinks(
+            kAffFields, std::vector<uint64_t>(nWords, 0));
+        {
+            int64_t p2[kAffFields], p1[kAffFields];
+            for (int f = 0; f < kAffFields; ++f)
+                p2[f] = p1[f] = affField(events[0], f);
+            for (size_t k = 1; k < n; ++k) {
+                for (int f = 0; f < kAffFields; ++f) {
+                    const int64_t cur = affField(events[k], f);
+                    if (k >= 2) {
+                        const int64_t d1 = p1[f] - p2[f];
+                        const int64_t d2 = cur - p1[f];
+                        if (d2 != d1)
+                            kinks[f][k >> 6] |= uint64_t(1) << (k & 63);
+                    }
+                    p2[f] = p1[f];
+                    p1[f] = cur;
+                }
+            }
+        }
+        // Amortized O(1) "first kink >= pos" queries; positions only move
+        // forward across the whole scan.
+        struct KinkIter {
+            const uint64_t* bits = nullptr;
+            size_t nbits = 0, nWords = 0, word = 0, base = 0;
+            uint64_t w = 0;
+            KinkIter() = default;
+            KinkIter(const std::vector<uint64_t>& b, size_t nb)
+                : bits(b.data()), nbits(nb), nWords((nb + 63) >> 6),
+                  w(b.empty() ? 0 : b[0]) {}
+            size_t nextGE(size_t pos) {
+                if (pos >= nbits) return nbits;
+                while (base + 64 <= pos) {
+                    ++word; base += 64;
+                    w = word < nWords ? bits[word] : 0;
+                }
+                if (pos > base) w &= ~uint64_t(0) << (pos - base);
+                for (;;) {
+                    if (w) {
+                        const size_t r = base + size_t(std::countr_zero(w));
+                        return r < nbits ? r : nbits;
+                    }
+                    if (++word >= nWords) return nbits;
+                    base += 64;
+                    w = bits[word];
+                }
+            }
+        };
+        KinkIter kit[kAffFields];
+        for (int f = 0; f < kAffFields; ++f) kit[f] = KinkIter(kinks[f], n);
+
+        std::vector<Plan> merged;
+        merged.reserve(plans.size());
+        for (const Plan& pl : plans) {
+            if (pl.patId >= 0 || pl.evCount < opt.minAffine) {
+                merged.push_back(pl);
+                continue;
+            }
+            const size_t pe = pl.evStart + pl.evCount;
+            size_t i = pl.evStart, litStart = pl.evStart;
+            while (i < pe) {
+                // Longest AP window from i: min over fields of the distance
+                // to that field's next kink (capped at the plan end and the
+                // decoder's per-op expansion bound).
+                size_t L = std::min<size_t>(pe - i, size_t(kMaxChunkExpand));
+                for (int f = 0; f < kAffFields && L > opt.minAffine; ++f) {
+                    const size_t k = kit[f].nextGE(i + 2);
+                    const size_t fieldEnd = std::min(k, pe);
+                    if (fieldEnd - i < L) L = fieldEnd - i;
+                }
+                if (L >= opt.minAffine) {
+                    AffineSpec s;
+                    for (int f = 0; f < kAffFields; ++f) {
+                        s.base[f] = affField(events[i], f);
+                        s.step[f] = affField(events[i + 1], f) - s.base[f];
+                    }
+                    if (affineRunValid(events, i, L, s)) {
+                        if (litStart < i)
+                            merged.push_back(
+                                {litStart, uint32_t(i - litStart), -1, 0, 0, 0});
+                        affDescs.push_back(s);
+                        merged.push_back(
+                            {i, uint32_t(L), -2, 0, 0,
+                             uint32_t(affDescs.size() - 1)});
+                        affineEvents += L;
+                        i += L;
+                        litStart = i;
+                        continue;
+                    }
+                }
+                ++i;
+            }
+            if (litStart < pe)
+                merged.push_back(
+                    {litStart, uint32_t(pe - litStart), -1, 0, 0, 0});
+        }
+        plans = std::move(merged);
+    }
+
     // ---- chunk packing --------------------------------------------------
     std::vector<ChunkOut> chunks;
     chunks.push_back(ChunkOut{});
@@ -2274,7 +2983,30 @@ bool writeRaid(const std::string& path, const std::vector<Event>& events,
     };
 
     for (const Plan& pl : plans) {
-        if (pl.patId < 0) {
+        if (pl.patId == -2) {
+            const AffineSpec& d = affDescs[pl.affId];
+            size_t pos = pl.evStart;
+            size_t left = pl.evCount;
+            while (left) {
+                ChunkOut& c = chunks.back();
+                size_t room = opt.chunkEvents - std::min<uint64_t>(c.expanded, opt.chunkEvents);
+                if (room == 0) { sealChunk(); continue; }
+                size_t take = std::min<size_t>(room, left);
+                if (c.opCount == 0) {
+                    c.firstEvent = expandedTotal;
+                    c.firstTimeUs = events[pos].timeUs;
+                }
+                writeAffineOp(c.payload, d, uint32_t(pos - pl.evStart),
+                              uint32_t(take));
+                c.opCount++;
+                c.expanded += uint32_t(take);
+                c.lastTimeUs = events[pos + take - 1].timeUs;
+                expandedTotal += take;
+                pos += take;
+                left -= take;
+                if (c.expanded >= opt.chunkEvents) sealChunk();
+            }
+        } else if (pl.patId < 0) {
             size_t pos = pl.evStart;
             size_t left = pl.evCount;
             while (left) {
@@ -2338,9 +3070,11 @@ bool writeRaid(const std::string& path, const std::vector<Event>& events,
         return false;
     }
 
-    return writeRaidDone(path, patSection, chunks, n, literalEvents,
-                         patterns.size(), uniqEv, uniqNotes, metaJson, opt,
-                         statsOut, err);
+    const bool ok = writeRaidDone(path, patSection, chunks, n, literalEvents,
+                                  patterns.size(), uniqEv, uniqNotes, metaJson,
+                                  opt, statsOut, err);
+    if (ok && statsOut) statsOut->affineEvents = affineEvents;
+    return ok;
 }
 
 bool writeRaidDoc(const std::string& path, const std::vector<char>& patSection,
@@ -3057,6 +3791,18 @@ void PendFmt2::reset() {
         S.acceptedTotal = 0;
         S.elementsTotal = 0;
         S.callFull = false;
+        S.repOpen = false;
+        S.repBody.clear();
+        S.repBaseUid.clear();
+        S.repT0Ms = S.repDtMs = S.repUidStep = S.repLastTMs = 0;
+        S.repCount = 0;
+        S.repG = 0;
+        S.prevSigOk = false;
+        S.prevOrd.clear();
+        S.prevEncs.clear();
+        S.prevEncExc.clear();
+        S.prevEncSeg.clear();
+        S.prevGrp.clear();
     }
     encs.clear();
     encExc.clear();
@@ -3107,12 +3853,16 @@ void PendFmt2::flushAll(std::vector<double>& out0,
                         std::vector<double>& out1) {
     flushSide(0, out0, false);
     flushSide(1, out1, false);
+    flushRepeat(0, out0);
+    flushRepeat(1, out1);
 }
 
 void PendFmt2::flushAllLiteral(std::vector<double>& out0,
                                std::vector<double>& out1) {
     flushSide(0, out0, true);
     flushSide(1, out1, true);
+    flushRepeat(0, out0);
+    flushRepeat(1, out1);
 }
 
 // Classify one (data,lengthMs) group's stack + uid series into an
@@ -3222,6 +3972,27 @@ bool PendFmt2::classifyGroup(const Side& S, const Group& g, EncGroup& e) {
     return e.segCount <= 8;
 }
 
+// Content signature of a pending span: hashes (data,lengthMs,stack) per
+// record plus consecutive-uid deltas — everything the BLOCK body depends
+// on except absolute uidAtStart values (patched by first-uid delta) and
+// the span timestamp. 64-bit: a collision would corrupt one element;
+// probability is ~1e-9 over a full dense song — accepted, same class of
+// risk as the format's own exact-double assumptions.
+static uint64_t spanSig(const std::vector<double>& rec, size_t n) {
+    uint64_t h = 0x243F6A8885A308D3ull;
+    auto mix = [&h](uint64_t v) {
+        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    };
+    for (size_t i = 0; i < n; ++i) {
+        const double* r = rec.data() + i * 5;
+        mix(std::bit_cast<uint64_t>(r[1]));
+        mix(std::bit_cast<uint64_t>(r[2]));
+        mix(std::bit_cast<uint64_t>(r[3]));
+        if (i) mix(std::bit_cast<uint64_t>(r[4] - rec[(i - 1) * 5 + 4]));
+    }
+    return h;
+}
+
 void PendFmt2::flushSide(int si, std::vector<double>& out,
                          bool literalOnly) {
     Side& S = sides[si];
@@ -3233,6 +4004,53 @@ void PendFmt2::flushSide(int si, std::vector<double>& out,
     }
     if (stackCnt.empty()) stackCnt.assign(65536, 0);
 
+    // Fast path: identical span content to the previous BLOCK span —
+    // rebuild the element body from the cached classification with a
+    // constant uidAtStart patch, skipping grouping/sort/classify.
+    if (!literalOnly && S.prevSigOk && n == S.prevN) {
+        if (spanSig(S.rec, n) == S.prevSig) {
+            const double uidDelta = S.rec[4] - S.prevFirstUid;
+            elemBody.clear();
+            uint64_t elemDoubles = 3;
+            for (uint32_t oi = 0; oi < S.prevOrd.size(); ++oi) {
+                const uint32_t gi = S.prevOrd[oi];
+                const Side::PrevGrp& pg = S.prevGrp[gi];
+                const EncGroup& e = S.prevEncs[gi];
+                elemBody.push_back(pg.data);
+                elemBody.push_back(pg.lengthMs);
+                elemBody.push_back(double(pg.count));
+                elemBody.push_back(double(e.stackMode));
+                elemBody.push_back(e.stack0);
+                elemBody.push_back(e.stackStep);
+                elemBody.push_back(double(e.excCount));
+                for (uint32_t k = 0; k < e.excCount; ++k) {
+                    elemBody.push_back(S.prevEncExc[e.excOff + 2 * k]);
+                    elemBody.push_back(S.prevEncExc[e.excOff + 2 * k + 1]);
+                }
+                elemBody.push_back(double(e.segCount));
+                for (uint32_t k = 0; k < e.segCount; ++k) {
+                    const size_t o = e.segOff + 3 * k;
+                    elemBody.push_back(S.prevEncSeg[o]);
+                    elemBody.push_back(S.prevEncSeg[o + 1] + uidDelta);
+                    elemBody.push_back(S.prevEncSeg[o + 2]);
+                }
+                elemDoubles += 8 + uint64_t(2) * e.excCount +
+                               uint64_t(3) * e.segCount;
+            }
+            if (!(elemDoubles >= 5 * n ||
+                  S.rec.back() >= 4503599627370496.0)) {
+                ++spanSigHits;
+                chainRepeat(si, out, elemBody, double(S.prevGrp.size()),
+                            S.rec[0]);
+                S.rec.clear();
+                S.spanOpen = false;
+                S.curTimeUs = 0;
+                return;
+            }
+        }
+    }
+
+    ++spanSigSlow;
     // Group records by (data,lengthMs) — exact double equality.
     S.groups.clear();
     S.gmap.clear();
@@ -3292,6 +4110,9 @@ void PendFmt2::flushSide(int si, std::vector<double>& out,
     }
 
     if (!ok) {
+        // Literals break any pending repeat chain — flush it first so
+        // element order stays time-sorted.
+        flushRepeat(si, out);
         out.reserve(out.size() + n * 5);
         for (size_t i = 0; i < n; ++i) {
             const double* r = S.rec.data() + i * 5;
@@ -3301,38 +4122,250 @@ void PendFmt2::flushSide(int si, std::vector<double>& out,
         }
         S.elementsTotal += n;
     } else {
-        out.reserve(out.size() + size_t(elemDoubles));
-        out.push_back(-1.0);                    // BLOCK tag
-        out.push_back(S.rec[0]);                // shared timeMs
-        out.push_back(double(S.groups.size()));
-        for (uint32_t oi = 0; oi < S.ord.size(); ++oi) {
-            const uint32_t gi = S.ord[oi];
-            const Group& g = S.groups[gi];
-            const EncGroup& e = encs[gi];
-            out.push_back(g.data);
-            out.push_back(g.lengthMs);
-            out.push_back(double(g.pos.size()));
-            out.push_back(double(e.stackMode));
-            out.push_back(e.stack0);
-            out.push_back(e.stackStep);
-            out.push_back(double(e.excCount));
-            for (uint32_t k = 0; k < e.excCount; ++k) {
-                out.push_back(encExc[e.excOff + 2 * k]);
-                out.push_back(encExc[e.excOff + 2 * k + 1]);
-            }
-            out.push_back(double(e.segCount));
-            for (uint32_t k = 0; k < e.segCount; ++k) {
-                out.push_back(encSeg[e.segOff + 3 * k]);
-                out.push_back(encSeg[e.segOff + 3 * k + 1]);
-                out.push_back(encSeg[e.segOff + 3 * k + 2]);
-            }
-        }
-        S.elementsTotal += 1;
+        // BLOCK-eligible span: hand the group bytes to the repeat
+        // chainer — it either extends the pending REPEAT or starts a
+        // new candidate (flushed as BLOCK/REPEAT later, in order).
+        buildBody(S, elemBody);
+        chainRepeat(si, out, elemBody, double(S.groups.size()),
+                    S.rec[0]);
+        // Cache this span's classification for the signature fast path.
+        S.prevSig = spanSig(S.rec, n);
+        S.prevN = uint32_t(n);
+        S.prevFirstUid = S.rec[4];
+        S.prevOrd = S.ord;
+        S.prevEncs = encs;
+        S.prevEncExc = encExc;
+        S.prevEncSeg = encSeg;
+        S.prevGrp.clear();
+        S.prevGrp.reserve(S.groups.size());
+        for (const Group& g : S.groups)
+            S.prevGrp.push_back({g.data, g.lengthMs, uint32_t(g.pos.size())});
+        S.prevSigOk = true;
     }
 
     S.rec.clear();
     S.spanOpen = false;
     S.curTimeUs = 0;
+}
+
+// Write the classified span's BLOCK group-section bytes — everything
+// after the 3-double BLOCK header — in `ord` emission order. The
+// encs/encExc/encSeg scratch must still hold this span's classification.
+void PendFmt2::buildBody(Side& S, std::vector<double>& body) {
+    body.clear();
+    for (uint32_t oi = 0; oi < S.ord.size(); ++oi) {
+        const uint32_t gi = S.ord[oi];
+        const Group& g = S.groups[gi];
+        const EncGroup& e = encs[gi];
+        body.push_back(g.data);
+        body.push_back(g.lengthMs);
+        body.push_back(double(g.pos.size()));
+        body.push_back(double(e.stackMode));
+        body.push_back(e.stack0);
+        body.push_back(e.stackStep);
+        body.push_back(double(e.excCount));
+        for (uint32_t k = 0; k < e.excCount; ++k) {
+            body.push_back(encExc[e.excOff + 2 * k]);
+            body.push_back(encExc[e.excOff + 2 * k + 1]);
+        }
+        body.push_back(double(e.segCount));
+        for (uint32_t k = 0; k < e.segCount; ++k) {
+            body.push_back(encSeg[e.segOff + 3 * k]);
+            body.push_back(encSeg[e.segOff + 3 * k + 1]);
+            body.push_back(encSeg[e.segOff + 3 * k + 2]);
+        }
+    }
+}
+
+// Collect every uid segment's uidAtStart (repeat-0 basis) from an
+// encoded group body, in segment order — used to verify that a
+// candidate span's uids are exactly base + k*uidRepStep.
+static void collectSegUids(const std::vector<double>& body, int64_t G,
+                           std::vector<double>& out) {
+    out.clear();
+    size_t off = 0;
+    for (int64_t g = 0; g < G; ++g) {
+        const int64_t exc = int64_t(body[off + 6]);
+        const size_t segPos = off + 7 + 2 * size_t(exc);
+        const int64_t segs = int64_t(body[segPos]);
+        for (int64_t s = 0; s < segs; ++s)
+            out.push_back(body[segPos + 1 + 3 * size_t(s) + 1]);
+        off = segPos + 1 + 3 * size_t(segs);
+    }
+}
+
+void PendFmt2::chainRepeat(int si, std::vector<double>& out,
+                           const std::vector<double>& body, double G,
+                           double timeMs) {
+    Side& S = sides[si];
+    const int64_t gcount = int64_t(G);
+
+    auto startNew = [&]() {
+        S.repOpen = true;
+        S.repBody = body;
+        S.repT0Ms = timeMs;
+        S.repLastTMs = timeMs;
+        S.repCount = 1;
+        S.repG = G;
+        S.repDtMs = 0;
+        S.repUidStep = 0;
+        collectSegUids(S.repBody, gcount, S.repBaseUid);
+    };
+
+    if (!S.repOpen) {
+        startNew();
+        return;
+    }
+
+    // Match: identical body except each segment's uidAtStart shifted by
+    // repCount*uidRepStep, and dt == repDtMs (set by the second span).
+    // All comparisons are exact — stacks/data are integer-valued and
+    // uids are global emit indices.
+    const double dt = timeMs - S.repLastTMs;
+    bool match = dt > 0 && body.size() == S.repBody.size() &&
+                 gcount == int64_t(S.repG);
+    double uidDelta = 0;
+    size_t segIdx = 0;
+    if (match) {
+        size_t a = 0, b = 0;
+        for (int64_t g = 0; g < gcount && match; ++g) {
+            for (int k = 0; k < 7; ++k) {
+                if (body[b + k] != S.repBody[a + k]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) break;
+            const int64_t exc = int64_t(body[b + 6]);
+            for (int64_t k = 0; k < 2 * exc && match; ++k) {
+                if (body[b + 7 + k] != S.repBody[a + 7 + k])
+                    match = false;
+            }
+            if (!match) break;
+            const size_t segPosB = b + 7 + 2 * size_t(exc);
+            const size_t segPosA = a + 7 + 2 * size_t(exc);
+            const int64_t segs = int64_t(body[segPosB]);
+            if (segs != int64_t(S.repBody[segPosA])) {
+                match = false;
+                break;
+            }
+            for (int64_t s = 0; s < segs && match; ++s) {
+                const size_t oB = segPosB + 1 + 3 * size_t(s);
+                const size_t oA = segPosA + 1 + 3 * size_t(s);
+                if (body[oB] != S.repBody[oA] ||
+                    body[oB + 2] != S.repBody[oA + 2]) {
+                    match = false;
+                    break;
+                }
+                const double d = body[oB + 1] - S.repBaseUid[segIdx];
+                if (segIdx == 0) {
+                    uidDelta = d;
+                } else if (d != uidDelta) {
+                    match = false;
+                    break;
+                }
+                ++segIdx;
+            }
+            if (!match) break;
+            const size_t adv = 8 + 2 * size_t(exc) + 3 * size_t(segs);
+            a += adv;
+            b += adv;
+        }
+    }
+
+    if (match) {
+        if (S.repCount == 1) {
+            // Second span fixes the chain's stride and uid step.
+            S.repDtMs = dt;
+            S.repUidStep = uidDelta;
+        } else if (dt != S.repDtMs ||
+                   uidDelta != double(S.repCount) * S.repUidStep) {
+            match = false;
+        }
+    }
+
+    if (!match) {
+        flushRepeat(si, out);
+        startNew();
+        return;
+    }
+    ++S.repCount;
+    S.repLastTMs = timeMs;
+}
+
+void PendFmt2::flushRepeat(int si, std::vector<double>& out) {
+    Side& S = sides[si];
+    if (!S.repOpen) return;
+    S.repOpen = false;
+    out.reserve(out.size() + S.repBody.size() + 6);
+    if (S.repCount <= 1) {
+        out.push_back(-1.0);              // BLOCK
+        out.push_back(S.repT0Ms);
+        out.push_back(S.repG);
+    } else {
+        out.push_back(-3.0);              // REPEAT
+        out.push_back(S.repT0Ms);
+        out.push_back(S.repDtMs);
+        out.push_back(double(S.repCount));
+        out.push_back(S.repUidStep);
+        out.push_back(S.repG);
+    }
+    out.insert(out.end(), S.repBody.begin(), S.repBody.end());
+    S.elementsTotal += 1;
+    S.repBody.clear();
+    S.repBaseUid.clear();
+}
+
+// Fused sink for the packed-notes miss path: delivers each decoded event
+// straight into the PendFmt2/5-double conversion, skipping the
+// Event+index vector round-trip. Replicates rangeWindowPackedNotesChunk's
+// emitOne exactly, including room-full stop (stopped flag — the decode
+// finishes the slice but later events are dropped; resume uses the last
+// ACCEPTED index/time, identical to the early-exit semantics).
+struct PackedNotesSink {
+    PendFmt2* fmt2 = nullptr;
+    std::vector<double>* out0 = nullptr;
+    std::vector<double>* out1 = nullptr;
+    size_t room0 = 0, room1 = 0;
+    size_t emitted0 = 0, emitted1 = 0;
+    uint64_t minIndex = 0;
+    uint64_t* lastIndex = nullptr;
+    int64_t* lastTimeUs = nullptr;
+    uint64_t* stackSum = nullptr;
+    bool stopped = false;
+};
+
+void packedNotesSink(void* vp, const Event& e, uint64_t idx) {
+    auto& s = *static_cast<PackedNotesSink*>(vp);
+    if (s.stopped || idx < s.minIndex) return;
+    const int lane = e.lane;
+    const int side = e.side;
+    if (lane > 3 || (side != 0 && side != 1)) return;
+    std::vector<double>& out = side == 1 ? *s.out1 : *s.out0;
+    if (s.fmt2) {
+        const size_t room = side == 1 ? s.room1 : s.room0;
+        const int rc = s.fmt2->add(
+            side, e.timeUs, double((side == 1 ? 0 : 4) + lane),
+            double(e.lengthUs) * 0.001,
+            double(e.stack > 1 ? e.stack : 1), double(idx), room, out);
+        if (rc != 0) { s.stopped = true; return; }
+    } else {
+        size_t& emitted = side == 1 ? s.emitted1 : s.emitted0;
+        const size_t room = side == 1 ? s.room1 : s.room0;
+        if (emitted >= room) { s.stopped = true; return; }
+        const size_t old = out.size();
+        out.resize(old + 5);
+        double* r = out.data() + old;
+        r[0] = double(e.timeUs) * 0.001;
+        r[1] = double((side == 1 ? 0 : 4) + lane);
+        r[2] = double(e.lengthUs) * 0.001;
+        r[3] = double(e.stack > 1 ? e.stack : 1);
+        r[4] = double(idx);
+        ++emitted;
+    }
+    *s.stackSum += e.stack ? e.stack : 1;
+    *s.lastIndex = idx;
+    *s.lastTimeUs = e.timeUs;
 }
 
 struct Reader::Impl {
@@ -3358,6 +4391,10 @@ struct Reader::Impl {
     // on the reference path. Lives as long as patternBlob_/patterns_.
     std::vector<CPattern> cpat_;
     std::atomic<uint64_t> cpatBytes_{0};  // compiled-cache footprint
+    // Decoded-leaf cache: transform-free expansions of uniform patterns,
+    // built lazily on first emitLeafCachedC use. Entries are immutable
+    // shared_ptrs; the map itself is mutex-guarded.
+    LeafCache leafCache_;
     bool useCompiled_ = [] {
         const char* s = ::getenv("RAID_REF_OPS");
         return !(s && s[0] == '1');
@@ -3405,11 +4442,11 @@ struct Reader::Impl {
     std::unordered_map<uint32_t, std::shared_ptr<Inflight>> inflight_;
 
     Semaphore decSem_;
-    int decTotal_ = 2;
-    uint64_t memBudget_ = 128ull << 20;   // default 128 MiB
+    int decTotal_ = 4;
+    uint64_t memBudget_ = 512ull << 20;   // default 512 MiB
     uint64_t maxChunkEvents_ = 0;
 
-    Impl() : decSem_(2) { recomputeLimits(); }
+    Impl() : decSem_(4) { recomputeLimits(); }
     ~Impl() { if (f_) std::fclose(f_); }
 
     void recomputeLimits() {
@@ -3767,7 +4804,7 @@ struct Reader::Impl {
 
         const size_t before = out.size();
         Cur cur{payload.data(), payload.data() + payload.size()};
-        Env env{&patternBlob_, &patterns_, &patHasInst_, &patUniform_};
+        Env env{&patternBlob_, &patterns_, &patHasInst_, &patUniform_, &leafCache_};
         Ctx ctx{};
         EmitOut eo{&out, 0, e.expanded};
         eo.stats = &evalStats_;
@@ -4060,7 +5097,9 @@ struct Reader::Impl {
     // not the whole chunk.
     bool decodeChunkSliced(const ChunkEnt& e, int64_t qLo, int64_t qHi,
                            std::vector<Event>& out, std::vector<uint64_t>& indices,
-                           std::string& err) {
+                           std::string& err,
+                           void* sinkCtx = nullptr,
+                           void (*sink)(void*, const Event&, uint64_t) = nullptr) {
         if (e.expanded > maxChunkEvents_) {
             err = "chunk expands beyond the memory budget";
             return false;
@@ -4081,10 +5120,12 @@ struct Reader::Impl {
 
         const size_t before = out.size(), beforeIdx = indices.size();
         Cur cur{payload.data(), payload.data() + payload.size()};
-        Env env{&patternBlob_, &patterns_, &patHasInst_, &patUniform_};
+        Env env{&patternBlob_, &patterns_, &patHasInst_, &patUniform_, &leafCache_};
         Ctx ctx{};
         EmitOut eo{&out, 0, e.expanded, qLo, qHi, &indices, e.firstEvent};
         eo.stats = &evalStats_;
+        eo.sinkCtx = sinkCtx;
+        eo.sink = sink;
         const auto tEmit0 = std::chrono::steady_clock::now();
         bool emitOk;
         {
@@ -4120,7 +5161,10 @@ struct Reader::Impl {
     // rangeChunk; misses decode only the requested window (no cache insert).
     bool rangeWindowChunk(size_t i, int64_t startUs, int64_t endUs,
                           std::vector<Event>& out, std::vector<uint64_t>& indices,
-                          std::string& err) {
+                          std::string& err,
+                          void* sinkCtx = nullptr,
+                          void (*sink)(void*, const Event&, uint64_t) = nullptr,
+                          bool noRangeChunk = false) {
         if (i >= chunks_.size()) { err = "chunk index out of range"; return false; }
         const uint64_t base = chunks_[i].firstEvent;
         {
@@ -4150,14 +5194,18 @@ struct Reader::Impl {
             const int64_t ovHi = endUs < ce.lastTimeUs ? endUs : ce.lastTimeUs;
             const bool mostlyCovered = span > 0 &&
                 int64_t(ovHi - ovLo) * 2 >= span;
-            if (mostlyCovered)
+            // Packed-notes callers pass noRangeChunk: sequential streaming
+            // never revisits a chunk, so whole-decode + LRU insert just
+            // materializes events twice (c.events, then the window drain).
+            if (mostlyCovered && !noRangeChunk)
                 return rangeChunk(i, startUs, endUs, out, &indices, err);
         }
         cacheMisses_.fetch_add(1, std::memory_order_relaxed);
         missSlice_.fetch_add(1, std::memory_order_relaxed);
         chunkDecodes_.fetch_add(1, std::memory_order_relaxed);
         bytesDecoded_.fetch_add(chunks_[i].rawSize, std::memory_order_relaxed);
-        return decodeChunkSliced(chunks_[i], startUs, endUs, out, indices, err);
+        return decodeChunkSliced(chunks_[i], startUs, endUs, out, indices, err,
+                                 sinkCtx, sink);
     }
 
     // rangeWindowPackedChunk: cache hits pack straight out of the resident
@@ -4309,12 +5357,27 @@ struct Reader::Impl {
         }
         std::vector<Event> tmpEv;
         std::vector<uint64_t> tmpIdx;
-        if (!rangeWindowChunk(i, startUs, endUs, tmpEv, tmpIdx, err))
+        // Slice decodes deliver events straight into the pend conversion
+        // via packedNotesSink (no Event-vector round-trip). Cache-hit and
+        // whole-chunk paths still materialize vectors — drained below.
+        PackedNotesSink sink;
+        sink.fmt2 = fmt2;
+        sink.out0 = &out0;
+        sink.out1 = &out1;
+        sink.room0 = room0;
+        sink.room1 = room1;
+        sink.minIndex = minIndex;
+        sink.lastIndex = &lastIndex;
+        sink.lastTimeUs = &lastTimeUs;
+        sink.stackSum = &stackSum;
+        if (!rangeWindowChunk(i, startUs, endUs, tmpEv, tmpIdx, err,
+                              &sink, packedNotesSink, true))
             return -1;
         for (size_t k = 0; k < tmpEv.size(); ++k) {
             if (tmpIdx[k] < minIndex) continue;
             if (emitOne(tmpEv[k], tmpIdx[k]) == 1) return 1;
         }
+        if (sink.stopped) return 1;
         return 0;
     }
 };

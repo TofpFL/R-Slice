@@ -47,10 +47,13 @@ namespace gh { struct FlpProject; }
 namespace gh::raid {
 
 // v2: chunk ops extended with op-3 (pattern groups) and op-4 (bursts).
+// v3: chunk op-5 (affine runs) — literal events whose wire fields are each
+//     a constant or arithmetic progression, stored as base+step per field.
 // v1 files only contain ops 0-2, which decode identically, so the reader
-// accepts both; writers always emit kVersion so older builds reject new
-// files up front instead of failing mid-decode with "unknown op kind".
-constexpr uint32_t kVersion = 2;
+// accepts all versions; writers stamp the lowest version that expresses
+// the file so older builds reject new files up front instead of failing
+// mid-decode with "unknown op kind".
+constexpr uint32_t kVersion = 3;
 constexpr uint32_t kMinVersion = 1;
 constexpr char kMagic[4] = {'R', 'A', 'I', 'D'};
 constexpr size_t kHeaderSize = 128;
@@ -88,6 +91,9 @@ struct EvalStats {
     std::atomic<uint64_t> leafFbUnsorted{0};  // fallback: unsorted pattern
     std::atomic<uint64_t> leafFbDecode{0};    // fallback: sub-decode error
     std::atomic<uint64_t> uniformSkip{0};     // instance skipped: not uniform
+    std::atomic<uint64_t> leafCacheHits{0};   // decoded-leaf cache hits
+    std::atomic<uint64_t> leafCacheMisses{0}; // decoded-leaf cache builds
+    std::atomic<uint64_t> leafCacheFb{0};     // cache entries marked fallback
     EvalStats() = default;
     EvalStats(const EvalStats& o)
         : leafInstances(o.leafInstances.load()),
@@ -98,7 +104,10 @@ struct EvalStats {
           leafFbAbs(o.leafFbAbs.load()),
           leafFbUnsorted(o.leafFbUnsorted.load()),
           leafFbDecode(o.leafFbDecode.load()),
-          uniformSkip(o.uniformSkip.load()) {}
+          uniformSkip(o.uniformSkip.load()),
+          leafCacheHits(o.leafCacheHits.load()),
+          leafCacheMisses(o.leafCacheMisses.load()),
+          leafCacheFb(o.leafCacheFb.load()) {}
     EvalStats& operator=(const EvalStats& o) {
         if (this != &o) {
             leafInstances = o.leafInstances.load();
@@ -110,6 +119,9 @@ struct EvalStats {
             leafFbUnsorted = o.leafFbUnsorted.load();
             leafFbDecode = o.leafFbDecode.load();
             uniformSkip = o.uniformSkip.load();
+            leafCacheHits = o.leafCacheHits.load();
+            leafCacheMisses = o.leafCacheMisses.load();
+            leafCacheFb = o.leafCacheFb.load();
         }
         return *this;
     }
@@ -123,6 +135,9 @@ struct EvalStats {
         leafFbUnsorted += o.leafFbUnsorted.load();
         leafFbDecode += o.leafFbDecode.load();
         uniformSkip += o.uniformSkip.load();
+        leafCacheHits += o.leafCacheHits.load();
+        leafCacheMisses += o.leafCacheMisses.load();
+        leafCacheFb += o.leafCacheFb.load();
     }
 };
 
@@ -134,6 +149,7 @@ struct Info {
     uint64_t chunkCount = 0;
     uint64_t patternCount = 0;
     uint64_t literalEvents = 0;   // events stored as literals (after dedup)
+    uint64_t affineEvents = 0;    // events stored as affine runs (v3 op 5)
     uint64_t uniqueEvents = 0;    // events stored in pattern defs (each once)
     uint64_t uniqueNotes = 0;     // stack-weighted notes in pattern defs
     uint64_t storedBytes = 0;     // chunk payload bytes after deflate
@@ -158,6 +174,10 @@ struct EncodeOptions {
     uint32_t maxPattern = 512;      // longest run the matcher tries (<= kMaxChunkExpand)
     int compressLevel = 6;          // miniz level 1..10
     bool patterns = true;           // false: store every event literally
+    bool affine = false;            // true: extract affine runs from literal
+                                    // plans into v3 op-5 ops (format v3)
+    uint32_t minAffine = 12;        // shortest affine run worth an op-5
+                                    // (>= 2; only used when affine = true)
     uint32_t laneBound = 0;         // reserved for lane-range validation (0 = 256)
     uint64_t maxDetectEvents = 0;   // 0 = no limit; pattern matching is skipped
                                      // above this many input events (memory)
@@ -200,10 +220,12 @@ struct PatternRec {
 // ------------------------------------------- format-2 pend emitter ------
 // RUN_DESCRIPTOR_ABI.md v2: buffers the playable-note stream one
 // timestamp span per side and emits either literal 5-double records
-// ([timeMs, data, lengthMs, stack, uid], tag = timeMs >= 0) or a single
+// ([timeMs, data, lengthMs, stack, uid], tag = timeMs >= 0), a single
 // BLOCK element (tag -1) per span when every (data,lengthMs) group
-// satisfies the stack/uid encoding preconditions. RUN (tag -2) is
-// reserved and never emitted.
+// satisfies the stack/uid encoding preconditions, or a REPEAT element
+// (tag -3) when consecutive spans are identical modulo a constant
+// time stride and uid delta. RUN (tag -2) is reserved and never
+// emitted.
 //
 // Owned by the ABI engine (AbiEngine::fmt2) and threaded through
 // ChartStream::pumpPackedNotes -> Reader::rangeWindowPackedNotes ->
@@ -260,8 +282,39 @@ public:
         uint64_t acceptedTotal = 0;
         uint64_t elementsTotal = 0; // elements appended since reset
         bool callFull = false;
+        // Pending REPEAT (tag -3) candidate: repBody holds the encoded
+        // group doubles shared verbatim by every repeat (BLOCK group
+        // section, repeat-0 uid segments); repCount repeats at stride
+        // repDtMs starting at repT0Ms, with per-repeat uid delta
+        // repUidStep. repBaseUid caches each segment's repeat-0
+        // uidAtStart for delta verification. repCount==1 flushes as a
+        // plain BLOCK — REPEAT is only emitted for chains of 2+.
+        bool repOpen = false;
+        std::vector<double> repBody;
+        std::vector<double> repBaseUid;
+        double repT0Ms = 0, repDtMs = 0, repUidStep = 0;
+        double repLastTMs = 0;
+        uint64_t repCount = 0;
+        double repG = 0;
+        // Span-signature cache: the last BLOCK-classified span's content
+        // signature plus its full classification (groups/order/encodings).
+        // A later span with the same signature rebuilds its element body
+        // from this cache with a constant uidAtStart patch — identical to
+        // re-running grouping+classify, minus the per-record passes.
+        bool prevSigOk = false;
+        uint64_t prevSig = 0;
+        uint32_t prevN = 0;
+        double prevFirstUid = 0;
+        std::vector<uint32_t> prevOrd;
+        std::vector<EncGroup> prevEncs;
+        std::vector<double> prevEncExc;
+        std::vector<double> prevEncSeg;
+        struct PrevGrp { double data, lengthMs; uint32_t count; };
+        std::vector<PrevGrp> prevGrp;
     };
     Side sides[2];
+    // Profiling: span-signature fast-path hits vs full classifications.
+    uint64_t spanSigHits = 0, spanSigSlow = 0;
 
     // Seek/clear: drop buffered spans and zero all counters. Buffered
     // records are committed debt — callers must clear the pend queues
@@ -286,11 +339,23 @@ public:
 private:
     void flushSide(int s, std::vector<double>& out, bool literalOnly);
     bool classifyGroup(const Side& S, const Group& g, EncGroup& e);
+    // Write the classified span's BLOCK group-section bytes (everything
+    // after the 3-double BLOCK header) into `body`, in emission order.
+    void buildBody(Side& S, std::vector<double>& body);
+    // Extend the pending REPEAT with this span's body, or flush the
+    // pending repeat and start a new candidate. `G` is the group count,
+    // `timeMs` the span's shared timestamp.
+    void chainRepeat(int si, std::vector<double>& out,
+                     const std::vector<double>& body, double G,
+                     double timeMs);
+    // Emit the pending repeat as BLOCK (count 1) or REPEAT (count 2+).
+    void flushRepeat(int si, std::vector<double>& out);
 
     // Classification scratch (reused across flushes; cleared per span).
     std::vector<EncGroup> encs;
     std::vector<double> encExc;    // (indexDelta, stackValue) pairs
     std::vector<double> encSeg;    // (startIdx, uidAtStart, step) triples
+    std::vector<double> elemBody;  // last classified span's group bytes
     std::vector<uint32_t> stackTouched;
     std::vector<uint32_t> stackCnt;  // 65536-entry dominant-value counter
 };
@@ -451,7 +516,7 @@ public:
     // once across all threads (default 2); `bytes` caps the events a single
     // chunk decode may materialize — a chunk whose expanded count exceeds
     // bytes/sizeof(Event) is rejected with an error instead of allocating
-    // beyond the budget (default 128 MiB, still bounded by kMaxChunkExpand).
+    // beyond the budget (default 512 MiB, still bounded by kMaxChunkExpand).
     // Call before opening or while idle; changing it does not affect decodes
     // already running.
     void setMaxConcurrentDecodes(int n);
@@ -519,8 +584,8 @@ private:
 
     struct Impl;
     std::shared_ptr<Impl> impl_;
-    int decTotal_ = 2;
-    uint64_t memBudget_ = 128ull << 20;
+    int decTotal_ = 4;
+    uint64_t memBudget_ = 512ull << 20;
 };
 
 // Incremental op-stream logger. Call tick(horizonUs) as playback advances;
@@ -584,8 +649,8 @@ bool writeRaidDoc(const std::string& path, const std::vector<char>& patSection,
                   uint64_t uniqueNotes, std::string_view metaJson,
                   const EncodeOptions& opt, Info* statsOut, std::string& err);
 
-// Minimum format version a sealed chunk payload requires (1 or kVersion).
-// See raid.cpp payloadHasV2Ops.
+// Minimum format version a sealed chunk payload requires (1, 2 or 3).
+// See raid.cpp payloadMinVersion.
 uint32_t chunkPayloadVersion(const std::vector<char>& payload);
 
 // Quick magic check without parsing the index.

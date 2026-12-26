@@ -125,6 +125,7 @@ void rs_notes_setDir(int h, int dir,
                      double v12, double v13, double v14, double v15);
 void rs_notes_add(int h, float time, int dir);
 void rs_notes_kill(int h, int index);
+void rs_notes_setKillGrace(int h, float graceMs);
 void rs_notes_removePrefix(int h, int n);
 int rs_notes_draw(int h,
                   double now, double pxPerMs, double dirSign,

@@ -4,6 +4,19 @@ All notable changes will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.8]
+
+### Added
+
+- `.raid` format v3: chunk op-5 **affine runs** — literal events whose wire fields are each a constant or arithmetic progression, stored as base+step per field instead of per-note varints. Decoder expands clip/playback windows arithmetically (O(1) window resolution, O(emitted) decode). Writers stamp the lowest expressing version, so v1/v2 files are unchanged and older builds reject v3 up front.
+- `raid_engine convert --codec affine|original` and `raid_engine affine <in> <out>` to encode/re-encode charts with affine run extraction; `raid_engine upgrade` re-stamps mislabeled headers (now version-aware through v3).
+- `raid_engine raidedit` and the doc model round-trip op-5 payloads bit-exactly; affine ops inside pattern defs are rejected, matching the decoder.
+- Phase C: format-2 pend element stream end-to-end (BLOCK/RUN descriptors, CONST/ARITH/EXC stack + uid segments).
+
+### Notes
+
+- Prebuilt Windows binaries ship as release assets: `R-Slice-Engine` (full game build) and `R-Slice-Tools` (raid_engine CLI + raidtool GUI + tests/libs/headers/docs).
+
 ## [Unreleased] — R-Slice noteskin system
 
 ### Added

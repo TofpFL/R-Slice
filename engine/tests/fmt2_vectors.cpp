@@ -101,9 +101,29 @@ int main() {
          1030, 0, 0, 2, 509,
          1040, 0, 0, 2, 512});
 
+    // V10 — REPEAT: 3 identical two-group BLOCK bodies at stride 500ms,
+    // uidRepStep 6. Repeat r sits at 1000 + r*500 with uids +6r.
+    runVec("V10",
+        {-3.0, 1000.0, 500.0, 3.0, 6.0, 2.0,
+         // group 0: data=4, count=2, CONST stack 65535, uid seg [0,100,1]
+         4.0, 0.0, 2.0, 1.0, 65535.0, 0.0, 0.0,
+         1.0, 0.0, 100.0, 1.0,
+         // group 1: data=2, count=1, CONST stack 3, uid seg [0,200,1]
+         2.0, 0.0, 1.0, 1.0, 3.0, 0.0, 0.0,
+         1.0, 0.0, 200.0, 1.0},
+        {1000, 4, 0, 65535, 100,
+         1000, 4, 0, 65535, 101,
+         1000, 2, 0, 3, 200,
+         1500, 4, 0, 65535, 106,
+         1500, 4, 0, 65535, 107,
+         1500, 2, 0, 3, 206,
+         2000, 4, 0, 65535, 112,
+         2000, 4, 0, 65535, 113,
+         2000, 2, 0, 3, 212});
+
     // V8 — corrupt tag: consumer must reject (elem_size == 0)
     {
-        std::vector<double> bad = {-3.0, 1.0, 2.0};
+        std::vector<double> bad = {-9.0, 1.0, 2.0};
         double sz = gh_engine_pend_elem_size(bad.data());
         double tm = gh_engine_pend_elem_time(bad.data());
         // elem_time on corrupt tag reads p[1] — only size is contractual

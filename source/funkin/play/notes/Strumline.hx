@@ -77,9 +77,15 @@ class Strumline extends FlxSpriteGroup
   function get_renderDistanceMs():Float
   {
     if (useCustomRenderDistance) return customRenderDistanceMs;
-    // Only divide by lower scroll speeds to fix renderDistance being too short.
-    // Dividing by higher scroll speeds breaks the input system by hitting later notes first!
-    return FlxG.height / Constants.PIXELS_PER_MS / (scrollSpeed < 1 ? scrollSpeed : 1);
+    // Screen-travel time scales as 1/scrollSpeed, but the window must
+    // never shrink below the judge may-hit horizon — records have to
+    // exist ~HIT_WINDOW_MS before note time or inputs hit later notes
+    // first (the old clamp at 1x avoided that but left high-scroll
+    // charts holding ~16x too many live GL/judge notes).
+    var s:Float = scrollSpeed > 0.01 ? scrollSpeed : 0.01;
+    var travel:Float = FlxG.height / Constants.PIXELS_PER_MS / s;
+    var floor:Float = Constants.HIT_WINDOW_MS * 2.0;
+    return travel > floor ? travel : floor;
   }
 
   /**
@@ -235,6 +241,31 @@ class Strumline extends FlxSpriteGroup
    *  examined record time from the most recent pend drain. -1 = empty. */
   public var raidQHead:Float = -1;
   public var raidQTail:Float = -1;
+
+  /**
+   * Density circuit-breaker. When the drained note rate stays above
+   * DENSE_BYPASS_NPS notes per song-second for ~500 ms of song time —
+   * or a single drain bursts past DENSE_BYPASS_INSTANT logical notes —
+   * delivery switches to aggregate run records on BOTH sides: no
+   * per-note judge records, no GL staging, no sprites. Sections that
+   * dense are unplayable; run records keep stack-linear tallies exact
+   * (the note counter still reaches its full count) while frames stay
+   * alive instead of flooding into a 1-2 FPS stall.
+   */
+  static inline var DENSE_BYPASS_NPS:Float = 2048;
+  static inline var DENSE_BYPASS_EXIT:Float = 819;
+  static inline var DENSE_BYPASS_INSTANT:Int = 32768;
+  var denseBypass:Bool = false;
+  var denseNotes:Float = 0;
+  var denseSpan:Float = 0;
+  var densePrevPos:Float = -1;
+  /**
+   * Windowed GL feeds for bypassed -3 REPEAT elements. The pend element
+   * is consumed atomically (all repeats judged up-front as run records),
+   * but GL notes are only expanded here as each repeat's time enters the
+   * render window — keeps times[] bounded to the visible band.
+   */
+  var glRepeatFeeds:Array<RaidGLRepeatFeed> = [];
 
   /**
    * Indicates which keys are pressed for which directions.
@@ -617,6 +648,21 @@ class Strumline extends FlxSpriteGroup
    */
   function drainPendNote(pt:Float, pData:Int, pLen:Float, pStack:Int, pUid:Float):Bool
   {
+    // Density bypass: even single notes become aggregate run records —
+    // per-note judge records are the flood. Holds lose their length
+    // (addRunRaw ignores it) and resolve as ordinary misses; at bypass
+    // density nothing is hittable anyway.
+    if (denseBypass && raidJudge != null && !raidJudge.compareMode
+      && !RaidNoteJudge.STRICT && !customPositionData)
+    {
+      raidJudge.addRunRaw(pt, pData, pLen, pStack > 0 ? pStack : 1, 1, pUid);
+      // Bypass skips judgement sprites, not visuals — keep the GL note
+      // so the chart still scrolls to the strumline. Run records never
+      // materialize, so the uid can't be kill-tracked.
+      if (raidGLNotes != null)
+        raidGLNotes.addNoteRaw(pt, pData, null, pUid, false);
+      return false;
+    }
     // kind is always null for streamed notes (the flat event buffer
     // carries no noteKind yet), so length==0 is the tap-note test.
     if (raidJudge != null && !customPositionData && pLen == 0
@@ -657,6 +703,68 @@ class Strumline extends FlxSpriteGroup
    */
   public function updateNotes():Void
   {
+    // Expand bypassed REPEAT feeds whose repeats just entered the render
+    // window. Runs before the early-out below: feeds can outlive the pend
+    // queue (the element was consumed atomically), so this must not depend
+    // on raidPendingCount().
+    #if (cpp && (windows || android))
+    if (raidSide >= 0 && raidGLNotes != null && glRepeatFeeds.length > 0)
+    {
+      var glNow:Float = conductorInUse.songPosition;
+      var glHi:Float = glNow + renderDistanceMs;
+      // Notes older than this are dead-on-arrival (the GL shader clips
+      // them at the same horizon) — skip feeding them entirely.
+      var glDead:Float = glNow - raidGLNotes.killGraceMs;
+      var fw:Int = 0;
+      for (fi in 0...glRepeatFeeds.length)
+      {
+        var f:RaidGLRepeatFeed = glRepeatFeeds[fi];
+        var lastRt:Float = f.dt > 0.0001 ? f.t0 + (f.n - 1) * f.dt : f.t0;
+        if (f.nextR < f.n && lastRt > glDead)
+        {
+          if (f.dt > 0.0001)
+          {
+            // Repeat times are arithmetic: the in-window range is O(1).
+            var rHi:Int = Std.int(Math.floor((glHi - f.t0) / f.dt));
+            if (rHi >= f.n) rHi = f.n - 1;
+            var rLo:Int = f.nextR;
+            var rDead:Int = Std.int(Math.ceil((glDead - f.t0) / f.dt));
+            if (rDead > rLo) rLo = rDead;
+            if (rLo < 0) rLo = 0;
+            // Density quantization: repeats closer than ~2 screen px are
+            // indistinguishable stacked quads, so ultra-dense chains emit
+            // at a stride instead of flooding times[]/staging. Only
+            // affects GL cosmetics — judge records still see every repeat.
+            var pxPerMs:Float = Constants.PIXELS_PER_MS
+              * (scrollSpeed > 0.01 ? scrollSpeed : 0.01);
+            var minDt:Float = pxPerMs > 0.001
+              ? Math.min(2.0 / pxPerMs, 200.0) : 200.0;
+            var stride:Int = Std.int(Math.ceil(minDt / f.dt));
+            if (stride < 1) stride = 1;
+            var r:Int = rLo;
+            while (r <= rHi)
+            {
+              var rt:Float = f.t0 + r * f.dt;
+              for (g in 0...f.gd.length)
+                raidGLNotes.addNoteRaw(rt, f.gd[g], null, -1, false);
+              r += stride;
+            }
+            if (rHi + 1 > f.nextR) f.nextR = rHi + 1;
+          }
+          else if (f.t0 <= glHi && f.t0 > glDead)
+          {
+            // Degenerate zero-stride repeat: all R copies share t0.
+            for (g in 0...f.gd.length)
+              raidGLNotes.addNoteRaw(f.t0, f.gd[g], null, -1, false);
+            f.nextR = f.n;
+          }
+          glRepeatFeeds[fw++] = f;
+        }
+      }
+      while (glRepeatFeeds.length > fw) glRepeatFeeds.pop();
+    }
+    #end
+
     // noteData stays empty for engine-streamed charts — their notes live
     // in the engine's native pend queue until drained below. Live sprites
     // (members is a high-water recycle pool) still need per-frame updates,
@@ -733,19 +841,27 @@ class Strumline extends FlxSpriteGroup
         var sdrained:Int = 0;
         var sskipped:Int = 0;
         var smaterialized:Int = 0;
-        var songPos:Float = conductorInUse.songPosition;
-        var mayHit:Bool = isPlayer &&
-          !(PlayState.instance != null && PlayState.instance.isBotPlayMode);
-        var mayLo:Float = songPos - Constants.HIT_WINDOW_MS;
-        var mayHi:Float = songPos + Constants.HIT_WINDOW_MS;
         // Aggregate delivery requires the batch judge — compare mode and
         // STRICT keep per-note records (STRICT pins format 1 anyway).
+        // The controlled human side can NEVER aggregate: a run record
+        // resolves wholesale at its timestamp, so notes inside the
+        // may-hit window would be un-hittable. mayHit sides expand
+        // every group per-note (identical to the format-1 path).
+        var mayHit:Bool = isPlayer &&
+          !(PlayState.instance != null && PlayState.instance.isBotPlayMode);
         var canAgg:Bool = raidJudge != null && !customPositionData &&
+          !raidJudge.compareMode && !RaidNoteJudge.STRICT && !mayHit;
+        // Density bypass deliberately includes the may-hit side: past
+        // DENSE_BYPASS_NPS nothing is hittable, and run records resolve
+        // as ordinary miss-runs there (getPendingMayHit skips them).
+        var canBypass:Bool = raidJudge != null && !customPositionData &&
           !raidJudge.compareMode && !RaidNoteJudge.STRICT;
         while (pi < pendN)
         {
           var esz:Int = Std.int(RaidEngine.pendElemSize(pp, off));
           if (esz <= 0) break; // corrupt element — leave queued
+          if (!denseBypass && denseNotes > DENSE_BYPASS_INSTANT)
+            denseBypass = true;
           var et:Float = RaidEngine.pendElemTime(pp, off);
           raidQTail = et;
           var tag:Float = pp[off];
@@ -765,23 +881,125 @@ class Strumline extends FlxSpriteGroup
             sdrained++;
             continue;
           }
-          if (et < songStart || et < hitWindowStart)
+          // REPEAT is exempt from the atomic skip — its tail repeats
+          // may still be in-window even when t0 is past due (expire
+          // splits the prefix when active; per-repeat gating below
+          // covers the inactive path).
+          if (tag != -3.0 && (et < songStart || et < hitWindowStart))
           {
             // Element wholly past due (expire handles this when active;
             // this covers compare/strict drains). BLOCK is atomic.
-            sskipped += tag == -1.0
+            var eSkip:Int = tag == -1.0
               ? RaidNoteJudge.elemLogical(pp, off) : 1;
+            sskipped += eSkip;
+            denseNotes += eSkip;
             pi++;
             off += esz;
             continue;
           }
           if (et > renderWindowStart) break; // too far ahead to render
+          denseNotes += RaidNoteJudge.elemLogical(pp, off);
           if (tag >= 0.0)
           {
             if (drainPendNote(et, Std.int(pp[off + 1]), pp[off + 2],
               Std.int(pp[off + 3]), pp[off + 4])) smaterialized++;
             pi++;
             off += 5;
+            sdrained++;
+            continue;
+          }
+          if (tag == -3.0)
+          {
+            // REPEAT: R identical BLOCK bodies at stride dt; repeat r
+            // sits at t0 + r*dt with every uid shifted by r*uStep. The
+            // element is atomic — all repeats are delivered now even
+            // when the tail is past the render window (bounded by the
+            // logical cap; auto-side run records resolve at their own
+            // timestamps, controlled-side records materialize on time).
+            var rt0:Float = pp[off + 1];
+            var rdt:Float = pp[off + 2];
+            var rN:Int = Std.int(pp[off + 3]);
+            var rUS:Float = pp[off + 4];
+            var rG:Int = Std.int(pp[off + 5]);
+            var rLogical:Int = Std.int(
+              RaidNoteJudge.elemLogical(pp, off) / rN);
+            var rgc:Int = off + 6;
+            // GL feed snapshot: the element is consumed atomically, so
+            // repeats past the render window can't be expanded now —
+            // glRepeatFeeds re-expands them per-frame as the window
+            // reaches them. Group `data` ints are repeat-invariant
+            // (only uids shift), so one small record covers all R.
+            // Covers every aggregated group: all groups under density
+            // bypass, tap groups only under canAgg (hold groups keep
+            // per-note sprites). May-hit non-bypass sides never
+            // aggregate, so they never reach this path.
+            if (canBypass && raidGLNotes != null && (denseBypass || !mayHit))
+            {
+              var gf = new RaidGLRepeatFeed();
+              gf.t0 = rt0;
+              gf.dt = rdt;
+              gf.n = rN;
+              gf.gd = [];
+              var gcw:Int = rgc;
+              for (g in 0...rG)
+              {
+                if (denseBypass || pp[gcw + 1] == 0)
+                  gf.gd.push(Std.int(pp[gcw]));
+                gcw = RaidNoteJudge.groupEnd(pp, gcw);
+              }
+              if (gf.gd.length > 0)
+              {
+                gf.nextR = 0;
+                glRepeatFeeds.push(gf);
+              }
+            }
+            for (r in 0...rN)
+            {
+              var rt:Float = rt0 + r * rdt;
+              if (rt < songStart || rt < hitWindowStart)
+              {
+                sskipped += rLogical;
+                continue;
+              }
+              var ub:Float = r * rUS;
+              var gc:Int = rgc;
+              for (g in 0...rG)
+              {
+                var gEnd:Int = RaidNoteJudge.groupEnd(pp, gc);
+                var gLen:Float = pp[gc + 1];
+                var gN:Int = Std.int(pp[gc + 2]);
+                if (denseBypass && canBypass)
+                {
+                  // Density bypass: one aggregate run record per group,
+                  // no per-note records — holds included. GL notes come
+                  // from the windowed feed snapshots instead of per-note
+                  // expansion (all repeats would flood times[] upfront).
+                  raidJudge.addRunRaw(rt, Std.int(pp[gc]), gLen,
+                    RaidNoteJudge.blockStackSum(pp, gc), gN,
+                    RaidNoteJudge.groupUid0(pp, gc) + ub);
+                }
+                else if (raidJudge != null && canAgg && gLen == 0)
+                {
+                  // Tap-note group: one aggregate judge record per
+                  // (repeat, group). GL notes come from the windowed
+                  // glRepeatFeeds snapshot — expanding every repeat
+                  // here would flood times[] with the whole chain.
+                  raidJudge.addRunRaw(rt, Std.int(pp[gc]), gLen,
+                    RaidNoteJudge.blockStackSum(pp, gc), gN,
+                    RaidNoteJudge.groupUid0(pp, gc) + ub);
+                }
+                else
+                {
+                  RaidNoteJudge.forEachGroupNote(pp, gc, gEnd, rt,
+                    function(nt, nd, nl, ns, nu) {
+                      if (drainPendNote(nt, nd, nl, ns, nu)) smaterialized++;
+                    }, ub);
+                }
+                gc = gEnd;
+              }
+            }
+            pi++;
+            off += esz;
             sdrained++;
             continue;
           }
@@ -793,8 +1011,20 @@ class Strumline extends FlxSpriteGroup
             var gEnd:Int = RaidNoteJudge.groupEnd(pp, gc);
             var gLen:Float = pp[gc + 1];
             var gN:Int = Std.int(pp[gc + 2]);
-            var inMayHit:Bool = mayHit && et >= mayLo && et <= mayHi;
-            if (raidJudge != null && canAgg && gLen == 0 && !inMayHit)
+            if (denseBypass && canBypass)
+            {
+              // Density bypass: one aggregate run record per group,
+              // no per-note records — holds included. GL gets one quad
+              // per group: every note in a group shares (t, data), so
+              // per-note expansion would draw identical overlapping
+              // sprites anyway.
+              raidJudge.addRunRaw(et, Std.int(pp[gc]), gLen,
+                RaidNoteJudge.blockStackSum(pp, gc), gN,
+                RaidNoteJudge.groupUid0(pp, gc));
+              if (raidGLNotes != null)
+                raidGLNotes.addNoteRaw(et, Std.int(pp[gc]), null, -1, false);
+            }
+            else if (raidJudge != null && canAgg && gLen == 0)
             {
               // Tap-note group outside the may-hit window: one aggregate
               // judge record; GL notes still need per-note expansion.
@@ -806,7 +1036,7 @@ class Strumline extends FlxSpriteGroup
                 var gl = raidGLNotes;
                 RaidNoteJudge.forEachGroupNote(pp, gc, gEnd, et,
                   function(gt, gd, gl2, gs, gu) {
-                    gl.addNoteRaw(gt, gd, null, gu);
+                    gl.addNoteRaw(gt, gd, null, gu, false);
                   });
               }
             }
@@ -840,6 +1070,28 @@ class Strumline extends FlxSpriteGroup
         }
         RaidProf.end("sdrain");
         }
+      // Density circuit-breaker evaluation: notes delivered per song-
+      // second over the last ~500 ms of song time. Hysteresis keeps it
+      // from flickering; it also runs when the pend is empty so a dense
+      // section that just ended releases the bypass.
+      var posNow:Float = conductorInUse.songPosition;
+      if (densePrevPos >= 0 && posNow > densePrevPos)
+      {
+        denseSpan += posNow - densePrevPos;
+        if (denseSpan >= 500)
+        {
+          var rate:Float = denseNotes / denseSpan * 1000;
+          if (!denseBypass && rate > DENSE_BYPASS_NPS) denseBypass = true;
+          else if (denseBypass && rate < DENSE_BYPASS_EXIT) denseBypass = false;
+          denseNotes = 0;
+          denseSpan = 0;
+        }
+      }
+      densePrevPos = posNow;
+      // While the circuit-breaker is engaged the judge merges all due
+      // records per direction per tick — per-run script/sound costs
+      // would otherwise dominate the frame at >2048 notes/sec.
+      if (raidJudge != null) raidJudge.mergeBypass = denseBypass;
     }
     #end
 
@@ -1253,6 +1505,12 @@ class Strumline extends FlxSpriteGroup
   {
     #if (cpp && (windows || android))
     if (raidSide >= 0) RaidEngine.pendClear();
+    denseBypass = false;
+    denseNotes = 0;
+    denseSpan = 0;
+    densePrevPos = -1;
+    glRepeatFeeds = [];
+    if (raidJudge != null) raidJudge.mergeBypass = false;
     #end
   }
 
@@ -1285,6 +1543,10 @@ class Strumline extends FlxSpriteGroup
     {
       note.alpha = 0.5;
       note.desaturate();
+      // GL notes have no desaturated-dim equivalent and sprites are
+      // hidden while the GL path is active — the note was judged, so
+      // its GL copy dies on any hit, not just removeNote ones.
+      if (note.noteData != null) raidGLNotes?.noteKilled(note.noteData);
     }
 
     if (note.holdNoteSprite != null)
@@ -1901,4 +2163,21 @@ class Strumline extends FlxSpriteGroup
     }
     return value;
   }
+}
+
+/**
+ * Windowed GL feed for one bypassed -3 REPEAT pend element. Repeat r sits
+ * at `t0 + r*dt`; every repeat shares the same G group `data` ints (only
+ * uids shift, which GL notes don't need — they die by time, not identity).
+ * `nextR` is the next repeat index not yet expanded into RaidGLNotes.
+ */
+class RaidGLRepeatFeed
+{
+  public var t0:Float = 0;
+  public var dt:Float = 0;
+  public var n:Int = 0;
+  public var gd:Array<Int> = [];
+  public var nextR:Int = 0;
+
+  public function new() {}
 }

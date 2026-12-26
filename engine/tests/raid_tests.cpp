@@ -465,6 +465,116 @@ void testEncoderValidation() {
     std::filesystem::remove(path);
 }
 
+void testAffine() {
+    // Op-5 affine runs: literal events whose wire fields are constant or
+    // arithmetic progressions. patterns=false keeps everything literal so
+    // the affine extractor sees the raw stream.
+    std::vector<raid::Event> ev;
+    // Run A: 200 events, every field an AP (time/lane/pitch/len/attr/type/
+    // stack). Small chunkEvents forces the run to split across chunks.
+    for (int i = 0; i < 200; ++i) {
+        raid::Event e;
+        e.timeUs = 1000000 + int64_t(i) * 500;
+        e.lengthUs = uint32_t(i) * 100;
+        e.pitch = 60 + i;          // pitch AP (wire pitch+1)
+        e.lane = uint8_t(3 - i % 4);  // lane AP? 3,2,1,0,3... NOT an AP —
+        // replaced below; keep lane constant instead for a clean run.
+        e.lane = 3;
+        e.side = 1; e.kind = 0; e.flags = 0;
+        e.type = uint16_t(i % 8);  // AP? no — periodic. Use AP instead.
+        e.type = uint16_t(i);
+        e.stack = uint16_t(2 + i); // stack AP 2..201
+        ev.push_back(e);
+    }
+    // Run B: irregular events (kink everywhere) — must stay literal.
+    for (int i = 0; i < 30; ++i) {
+        raid::Event e;
+        e.timeUs = ev.back().timeUs + 1000 + (i * 37) % 500;
+        e.lane = uint8_t((i * 7) % 4);
+        e.side = uint8_t(i & 1);
+        e.pitch = i % 3 == 0 ? 60 : -1;
+        e.lengthUs = uint32_t(i % 4) * 250;
+        e.stack = 1;
+        ev.push_back(e);
+    }
+    // Run C: AP with a single kink at index 20 — affine covers the head,
+    // the kink and tail must still decode exactly.
+    const size_t kinkBase = ev.size();
+    int64_t t = ev.back().timeUs + 1000;
+    for (int i = 0; i < 60; ++i) {
+        raid::Event e;
+        e.timeUs = t; t += 400;
+        e.lane = 1; e.side = 0; e.pitch = -1;
+        e.lengthUs = 0; e.stack = 1;
+        if (i == 20) e.lane = 2;  // single kink in the lane field
+        ev.push_back(e);
+    }
+    (void)kinkBase;
+
+    const std::string path = tmpPath("gh_raid_affine.raid");
+    raid::EncodeOptions opt;
+    opt.patterns = false;
+    opt.affine = true;
+    opt.minAffine = 8;
+    opt.chunkEvents = 64;   // forces affine ops to split across chunks
+    raid::Info info;
+    std::string err;
+    RCHECK(raid::writeRaid(path, ev, "{}", opt, &info, err));
+    RCHECK(info.affineEvents > 0);
+    RCHECK(info.affineEvents < info.logicalEvents);  // B stayed literal
+    RCHECK(info.version == 3);
+
+    // Decode-equivalence: every event field must match the source exactly.
+    raid::Reader rd;
+    RCHECK(rd.open(path, err));
+    RCHECK(rd.info().version == 3);
+    RCHECK(rd.info().logicalEvents == ev.size());
+    std::vector<raid::Event> all;
+    RCHECK(rd.range(0, INT64_MAX, all, err));
+    RCHECK(all.size() == ev.size());
+    size_t bad = 0;
+    for (size_t i = 0; i < ev.size() && i < all.size(); ++i) {
+        const raid::Event& a = all[i];
+        const raid::Event& b = ev[i];
+        if (a.timeUs != b.timeUs || a.lengthUs != b.lengthUs ||
+            a.pitch != b.pitch || a.lane != b.lane || a.side != b.side ||
+            a.kind != b.kind || a.flags != b.flags || a.type != b.type ||
+            a.stack != b.stack)
+            ++bad;
+    }
+    RCHECK(bad == 0);
+
+    // opLog must walk affine ops without error.
+    std::vector<raid::Reader::OpSegment> segs;
+    RCHECK(rd.opLog(0, INT64_MAX, segs, err));
+    RCHECK(!segs.empty());
+    rd.close();
+
+    // Without opt.affine the same events encode as v1 literals and still
+    // decode identically (codec choice must not change the event stream).
+    const std::string path2 = tmpPath("gh_raid_affine_off.raid");
+    opt.affine = false;
+    raid::Info info2;
+    RCHECK(raid::writeRaid(path2, ev, "{}", opt, &info2, err));
+    RCHECK(info2.affineEvents == 0);
+    RCHECK(info2.version <= 2);
+    raid::Reader rd2;
+    RCHECK(rd2.open(path2, err));
+    std::vector<raid::Event> all2;
+    RCHECK(rd2.range(0, INT64_MAX, all2, err));
+    RCHECK(all2.size() == ev.size());
+    size_t bad2 = 0;
+    for (size_t i = 0; i < ev.size() && i < all2.size(); ++i)
+        if (all2[i].timeUs != ev[i].timeUs || all2[i].lane != ev[i].lane ||
+            all2[i].stack != ev[i].stack || all2[i].pitch != ev[i].pitch)
+            ++bad2;
+    RCHECK(bad2 == 0);
+    rd2.close();
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(path2);
+}
+
 void testMalformed() {
     // Build one valid file, then corrupt it deterministically. Every mutated
     // copy must either decode identically or fail cleanly — never crash,
@@ -1176,6 +1286,7 @@ void runRaidTests() {
     testIntegrityAndLimits();
     testEmptyAndAsync();
     testEncoderValidation();
+    testAffine();
     testMalformed();
     testConcurrentAndBudget();
     testEngineSeek();
