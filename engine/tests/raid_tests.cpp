@@ -510,6 +510,31 @@ void testAffine() {
         ev.push_back(e);
     }
     (void)kinkBase;
+    // Run D: real-note shape — AP time/len/pitch/type/stack (the expensive
+    // columns) but high-entropy lane/side (splitmix noise deflate cannot
+    // predict), so lane+attr must go literal-column (mode 2, format v4).
+    // Long enough to clear the deflate benefit gate even at chunkEvents=64.
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    auto rnd = [&]() {
+        rng += 0x9E3779B97F4A7C15ull;
+        uint64_t z = rng;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31);
+    };
+    for (int i = 0; i < 600; ++i) {
+        raid::Event e;
+        e.timeUs = t; t += 250;
+        const uint64_t r = rnd();
+        e.lane = uint8_t(r & 3);
+        e.side = uint8_t((r >> 8) & 1);
+        e.kind = 0; e.flags = 0;
+        e.pitch = 60 + i;                    // AP
+        e.lengthUs = uint32_t(i) * 50;       // AP
+        e.type = uint16_t(i);                // AP
+        e.stack = uint16_t(1 + i);           // AP
+        ev.push_back(e);
+    }
 
     const std::string path = tmpPath("gh_raid_affine.raid");
     raid::EncodeOptions opt;
@@ -522,12 +547,13 @@ void testAffine() {
     RCHECK(raid::writeRaid(path, ev, "{}", opt, &info, err));
     RCHECK(info.affineEvents > 0);
     RCHECK(info.affineEvents < info.logicalEvents);  // B stayed literal
-    RCHECK(info.version == 3);
+    // Run A is pure-AP (v3) but Runs C/D carry literal columns -> v4.
+    RCHECK(info.version == 4);
 
     // Decode-equivalence: every event field must match the source exactly.
     raid::Reader rd;
     RCHECK(rd.open(path, err));
-    RCHECK(rd.info().version == 3);
+    RCHECK(rd.info().version == 4);
     RCHECK(rd.info().logicalEvents == ev.size());
     std::vector<raid::Event> all;
     RCHECK(rd.range(0, INT64_MAX, all, err));
@@ -571,8 +597,42 @@ void testAffine() {
     RCHECK(bad2 == 0);
     rd2.close();
 
+    // Lossless transcode: affine extraction on the already-encoded file
+    // must preserve the event stream exactly and never grow the file.
+    const std::string path3 = tmpPath("gh_raid_affine_tc.raid");
+    raid::EncodeOptions topt;
+    topt.affine = true;
+    raid::Info info3;
+    RCHECK(raid::transcodeAffine(path, path3, topt, &info3, err));
+    {
+        const uint64_t inSize =
+            std::filesystem::file_size(path);
+        const uint64_t outSize =
+            std::filesystem::file_size(path3);
+        if (outSize > inSize)
+            std::fprintf(stderr, "[tc] in=%llu out=%llu info3.raw=%llu stored=%llu\n",
+                         (unsigned long long)inSize, (unsigned long long)outSize,
+                         (unsigned long long)info3.rawBytes,
+                         (unsigned long long)info3.storedBytes);
+        RCHECK(outSize <= inSize);
+    }
+    raid::Reader rd3;
+    RCHECK(rd3.open(path3, err));
+    std::vector<raid::Event> all3;
+    RCHECK(rd3.range(0, INT64_MAX, all3, err));
+    RCHECK(all3.size() == ev.size());
+    size_t bad3 = 0;
+    for (size_t i = 0; i < ev.size() && i < all3.size(); ++i)
+        if (all3[i].timeUs != ev[i].timeUs || all3[i].lane != ev[i].lane ||
+            all3[i].stack != ev[i].stack || all3[i].pitch != ev[i].pitch ||
+            all3[i].side != ev[i].side || all3[i].type != ev[i].type)
+            ++bad3;
+    RCHECK(bad3 == 0);
+    rd3.close();
+
     std::filesystem::remove(path);
     std::filesystem::remove(path2);
+    std::filesystem::remove(path3);
 }
 
 void testMalformed() {

@@ -364,11 +364,15 @@ enum AffField : int {
     kAffTime = 0, kAffLen, kAffPitch, kAffLane, kAffAttr, kAffType, kAffStack
 };
 
-// One affine run's per-field encoding: value_k = base + k*step. step == 0
-// is stored as CONST on the wire (mode 0).
+// One affine run's per-field encoding. Wire modes: 0 = CONST (base only),
+// 1 = ARITH (base + k*step), 2 = LITERAL (n varints of wire-domain values,
+// carried in the op itself — see readAffineSpec/writeAffineOp). The time
+// field may not use mode 2: clip/window resolution stays O(1) arithmetic.
 struct AffineSpec {
     int64_t base[kAffFields] = {};
     int64_t step[kAffFields] = {};
+    uint8_t mode[kAffFields] = {};      // wire mode per field
+    uint32_t litOff[kAffFields] = {};   // decoder: column offset into lit
 };
 
 inline int64_t affField(const Event& e, int f) {
@@ -398,14 +402,47 @@ inline bool affRangeOk(int f, int64_t lo, int64_t hi) {
     }
 }
 
+// Decoder bound on literal (mode-2) column entries: 7 fields x
+// kMaxChunkExpand entries ~= 118 MiB of uint32 — same order as the event
+// buffer a maximal literal op already forces (emitLiteral).
+constexpr size_t kMaxAffineLitEntries =
+    size_t(kAffFields) * size_t(kMaxChunkExpand);
+
 // Reads the 7 field specs of an op-5 payload (count already consumed).
-bool readAffineSpec(Cur& cur, AffineSpec& s, std::string& err) {
+// Mode-2 fields carry n wire-domain varints each; when `lit` is non-null
+// they are decoded into it (columns contiguous in field order, s.litOff[f]
+// gives each field's first entry) and range-checked, otherwise they are
+// consumed and validated but not stored (op-log walk path).
+bool readAffineSpec(Cur& cur, AffineSpec& s, uint32_t n,
+                    std::vector<uint32_t>* lit, std::string& err) {
+    size_t litTotal = 0;
     for (int f = 0; f < kAffFields; ++f) {
         const uint8_t mode = cur.u8();
-        if (!cur.ok || (mode != 0 && mode != 1)) {
+        if (!cur.ok || mode > 2) {
             err = "bad affine field mode";
             return false;
         }
+        if (mode == 2) {
+            if (f == kAffTime) { err = "affine time cannot be literal"; return false; }
+            s.mode[f] = 2;
+            s.litOff[f] = uint32_t(litTotal);
+            litTotal += n;
+            if (litTotal > kMaxAffineLitEntries) {
+                err = "affine literal columns too large";
+                return false;
+            }
+            for (uint32_t k = 0; k < n; ++k) {
+                const uint64_t v = cur.var();
+                if (!cur.ok) { err = "truncated affine literal column"; return false; }
+                if (!affRangeOk(f, int64_t(v), int64_t(v))) {
+                    err = "affine literal value out of range";
+                    return false;
+                }
+                if (lit) lit->push_back(uint32_t(v));
+            }
+            continue;
+        }
+        s.mode[f] = mode;
         s.base[f] = cur.zig();
         s.step[f] = 0;
         if (mode == 1) s.step[f] = cur.zig();
@@ -425,6 +462,7 @@ bool readAffineSpec(Cur& cur, AffineSpec& s, std::string& err) {
 bool validateAffineSpec(const AffineSpec& s, uint32_t n, std::string& err) {
     const int64_t span = int64_t(n - 1);
     for (int f = 0; f < kAffFields; ++f) {
+        if (s.mode[f] == 2) continue;  // literal columns checked per value
         const int64_t v0 = s.base[f];
         const int64_t v1 = s.base[f] + span * s.step[f];
         if (f == kAffTime && v1 < v0) { err = "affine time goes backwards"; return false; }
@@ -436,21 +474,42 @@ bool validateAffineSpec(const AffineSpec& s, uint32_t n, std::string& err) {
     return true;
 }
 
+// Encoder-side affine run descriptor: the field spec plus the literal
+// (mode-2) columns. `lit` holds each literal field's wire-domain values
+// concatenated in field order, every column litStride entries long
+// (litStride == the full detected run length, so chunk splits slice
+// [offset, offset+n) out of each column).
+struct AffineDesc {
+    AffineSpec s;
+    std::vector<uint32_t> lit;
+    uint32_t litStride = 0;
+};
+
 // Op-5 affine run covering events [runStart+offset, runStart+offset+n) of
-// the detected run described by s (bases are re-anchored per piece so chunk
-// packing can split runs at room boundaries).
-void writeAffineOp(Buf& b, const AffineSpec& s, uint32_t offset, uint32_t n) {
+// the detected run described by d (AP bases are re-anchored per piece so
+// chunk packing can split runs at room boundaries; literal columns are
+// sliced at the same offset).
+void writeAffineOp(Buf& b, const AffineDesc& d, uint32_t offset, uint32_t n) {
     b.u8(kOpAffine);
     b.u32(n);
+    uint32_t colBase = 0;  // entry offset into d.lit for the next lit field
     for (int f = 0; f < kAffFields; ++f) {
-        const int64_t base = s.base[f] + int64_t(offset) * s.step[f];
-        if (s.step[f] == 0) {
+        const uint8_t m = d.s.mode[f];
+        if (m == 2) {
+            b.u8(2);
+            const uint32_t cb = colBase;
+            colBase += d.litStride;
+            for (uint32_t k = 0; k < n; ++k) b.var(d.lit[cb + offset + k]);
+            continue;
+        }
+        const int64_t base = d.s.base[f] + int64_t(offset) * d.s.step[f];
+        if (m == 0) {
             b.u8(0);
             b.zig(base);
         } else {
             b.u8(1);
             b.zig(base);
-            b.zig(s.step[f]);
+            b.zig(d.s.step[f]);
         }
     }
 }
@@ -771,7 +830,8 @@ bool emitAffine(Cur& cur, const Ctx& ctx, EmitOut& eo, std::string& err) {
         return false;
     }
     AffineSpec s;
-    if (!readAffineSpec(cur, s, err)) return false;
+    std::vector<uint32_t> lit;
+    if (!readAffineSpec(cur, s, n, &lit, err)) return false;
     if (!validateAffineSpec(s, n, err)) return false;
     // Clip-kept events form the contiguous index range [cLo,cHi); the
     // playback window intersects it arithmetically.
@@ -790,9 +850,11 @@ bool emitAffine(Cur& cur, const Ctx& ctx, EmitOut& eo, std::string& err) {
     const uint64_t seqBase = eo.produced;
     int64_t val[kAffFields];
     for (int f = 0; f < kAffFields; ++f)
-        val[f] = s.base[f] + int64_t(eLo) * s.step[f];
+        val[f] = s.mode[f] == 2 ? 0 : s.base[f] + int64_t(eLo) * s.step[f];
     for (uint32_t k = eLo; k < eHi; ++k) {
         Event e;
+        for (int f = 0; f < kAffFields; ++f)
+            if (s.mode[f] == 2) val[f] = lit[s.litOff[f] + k];
         e.timeUs = val[kAffTime];
         e.lengthUs = uint32_t(val[kAffLen]);
         e.pitch = int32_t(val[kAffPitch] - 1);
@@ -2012,7 +2074,7 @@ bool walkAffine(Cur& cur, const Ctx& ctx, WalkOut& wo, bool emit,
         return false;
     }
     AffineSpec s;
-    if (!readAffineSpec(cur, s, err)) return false;
+    if (!readAffineSpec(cur, s, n, nullptr, err)) return false;
     if (!validateAffineSpec(s, n, err)) return false;
     const uint32_t cLo = affTimeGE(s, n, ctx.clipLo);
     const uint32_t cHi = affTimeGE(s, n, ctx.clipHi);
@@ -2318,9 +2380,10 @@ struct ChunkOut {
 };
 
 // Compresses chunk payloads + meta + pattern section and writes the whole
-// Minimum format version a sealed chunk payload requires: 3 when it uses
-// affine (op-5) runs, 2 for group/burst ops, 1 otherwise, 0 when the op
-// stream cannot be parsed (the decoder will report the real error).
+// Minimum format version a sealed chunk payload requires: 4 for affine
+// runs with literal (mode-2) columns, 3 for pure-AP affine runs, 2 for
+// group/burst ops, 1 otherwise, 0 when the op stream cannot be parsed
+// (the decoder will report the real error).
 uint32_t payloadMinVersion(const std::vector<char>& p) {
     if (p.size() < 12) return 0;
     Cur cur{p.data(), p.data() + p.size()};
@@ -2339,13 +2402,21 @@ uint32_t payloadMinVersion(const std::vector<char>& p) {
         } else if (kind == kOpAffine) {
             const uint32_t n = uint32_t(cur.u32());
             if (!cur.ok || n == 0 || n > uint32_t(kMaxChunkExpand)) return 0;
+            uint32_t affNeed = 3;
             for (int f = 0; f < kAffFields; ++f) {
                 const uint8_t mode = cur.u8();
-                if (!cur.ok || (mode != 0 && mode != 1)) return 0;
-                (void)cur.var();                    // base (zigzag == varint)
-                if (mode == 1) (void)cur.var();     // step
+                if (!cur.ok || mode > 2) return 0;
+                if (mode == 2) {
+                    affNeed = 4;  // literal columns need v4
+                    for (uint32_t k = 0; k < n; ++k) (void)cur.var();
+                } else {
+                    (void)cur.var();                // base (zigzag == varint)
+                    if (mode == 1) (void)cur.var(); // step
+                }
             }
-            return 3;  // affine ops need v3; nothing later can lower that
+            // affine ops need >= v3; a later op could still raise `need`
+            // to 4, so keep scanning instead of returning early.
+            need = std::max(need, affNeed);
         } else if (kind == kOpPattern) {
             (void)cur.u32(); (void)cur.u32();
             for (int i = 0; i < 3; ++i) (void)cur.var();
@@ -2434,8 +2505,9 @@ bool writeRaidDone(const std::string& path, const std::vector<char>& patSection,
     const uint64_t patOffAbs = metaOffAbs + metaStored.size();
     uint64_t chunkOffAbs = patOffAbs + patStored.size();
 
-    // Emit the lowest version that expresses this file: v1 when no chunk
-    // uses group/burst ops, v2 otherwise.
+    // Emit the lowest version that expresses this file (see
+    // payloadMinVersion: v4 affine literal columns > v3 affine > v2
+    // group/burst > v1 plain).
     uint32_t outVersion = kMinVersion;
     for (const ChunkOut& c : chunks) {
         const uint32_t need = payloadMinVersion(c.payload.b);
@@ -2650,28 +2722,194 @@ bool embedAssets(const std::string& path,
     return true;
 }
 
-// Encoder-side acceptance check for an affine run events[i, i+L): the spec
-// must satisfy the decoder's endpoint rules AND reproduce every event field
-// exactly (guards any kink-math edge case). L <= kMaxChunkExpand and the
-// kFieldBound checks keep every product below 2^63.
-bool affineRunValid(const std::vector<Event>& ev, size_t i, size_t L,
-                    const AffineSpec& s) {
-    if (L < 2 || L > uint64_t(kMaxChunkExpand)) return false;
-    const int64_t span = int64_t(L - 1);
-    for (int f = 0; f < kAffFields; ++f) {
-        if (s.base[f] > kFieldBound || s.base[f] < -kFieldBound ||
-            s.step[f] > kFieldBound || s.step[f] < -kFieldBound)
-            return false;
-        const int64_t v0 = s.base[f];
-        const int64_t v1 = s.base[f] + span * s.step[f];
-        if (f == kAffTime && v1 < v0) return false;
-        if (!affRangeOk(f, std::min(v0, v1), std::max(v0, v1))) return false;
+// ---- affine run detection (encoder, shared by writeRaid + transcode) ---
+
+// Exact encoded sizes for the benefit gate.
+inline uint32_t uvarintLen(uint64_t v) {
+    uint32_t n = 1;
+    while (v >= 0x80) { v >>= 7; ++n; }
+    return n;
+}
+inline uint32_t zigLen(int64_t v) {
+    return uvarintLen(uint64_t((uint64_t(v) << 1) ^ uint64_t(v >> 63)));
+}
+
+// Deflated-size estimate for the keep/skip call. Chunk payloads are
+// deflated as a whole, so comparing independently deflated candidates
+// mirrors what the chunk compressor will see closely enough.
+size_t storedSizeOf(const std::vector<char>& raw, int level) {
+    std::vector<char> comp;
+    if (deflate(raw.data(), raw.size(), level, comp) &&
+        comp.size() < raw.size())
+        return comp.size();
+    return raw.size();
+}
+
+// "Kink" bitset for one field: bit k set when the field's second
+// difference at index k is nonzero — the furthest an AP can reach.
+struct KinkBits {
+    std::vector<uint64_t> w;
+};
+
+// Amortized O(1) "first kink >= pos" queries over one field's kink bitset;
+// positions only move forward across a scan.
+struct KinkIter {
+    const uint64_t* bits = nullptr;
+    size_t nbits = 0, nWords = 0, word = 0, base = 0;
+    uint64_t w = 0;
+    KinkIter() = default;
+    KinkIter(const std::vector<uint64_t>& b, size_t nb)
+        : bits(b.empty() ? nullptr : b.data()), nbits(nb),
+          nWords((nb + 63) >> 6), w(b.empty() ? 0 : b[0]) {}
+    size_t nextGE(size_t pos) {
+        if (pos >= nbits) return nbits;
+        while (base + 64 <= pos) {
+            ++word; base += 64;
+            w = word < nWords ? bits[word] : 0;
+        }
+        if (pos > base) w &= ~uint64_t(0) << (pos - base);
+        for (;;) {
+            if (w) {
+                const size_t r = base + size_t(std::countr_zero(w));
+                return r < nbits ? r : nbits;
+            }
+            if (++word >= nWords) return nbits;
+            base += 64;
+            w = bits[word];
+        }
     }
-    for (size_t k = 0; k < L; ++k)
-        for (int f = 0; f < kAffFields; ++f)
-            if (affField(ev[i + k], f) != s.base[f] + int64_t(k) * s.step[f])
+};
+
+// Encoder-side acceptance check for a candidate affine run ev[0..L)
+// described by d: the spec must satisfy the decoder's endpoint rules AND
+// reproduce every event field exactly (guards any kink-math or
+// column-layout edge case).
+bool affineDescValid(const Event* ev, size_t L, const AffineDesc& d,
+                     std::string& err) {
+    if (L < 2 || L > uint64_t(kMaxChunkExpand)) return false;
+    uint32_t colBase = 0;
+    for (int f = 0; f < kAffFields; ++f) {
+        if (d.s.mode[f] == 2) {
+            for (size_t k = 0; k < L; ++k)
+                if (d.lit[colBase + k] != uint64_t(affField(ev[k], f)))
+                    return false;
+            colBase += uint32_t(L);
+            continue;
+        }
+        if (d.s.base[f] > kFieldBound || d.s.base[f] < -kFieldBound ||
+            d.s.step[f] > kFieldBound || d.s.step[f] < -kFieldBound)
+            return false;
+        for (size_t k = 0; k < L; ++k)
+            if (affField(ev[k], f) != d.s.base[f] + int64_t(k) * d.s.step[f])
                 return false;
+    }
+    std::string verr;
+    if (!validateAffineSpec(d.s, uint32_t(L), verr)) {
+        err = verr;
+        return false;
+    }
     return true;
+}
+
+struct AffineHit {
+    size_t start = 0;    // offset into the scanned event range
+    uint32_t len = 0;
+    uint32_t desc = 0;   // index into descs
+};
+
+// Scans ev[0..n) for affine-coverable runs, appending accepted runs to
+// `hits` (in order) and their descriptors to `descs`. Only the time field
+// must be an AP — it keeps clip/window resolution O(1); every other field
+// is stored as an AP when kink-free across the window and as a literal
+// column otherwise, which is what makes real note streams (AP time,
+// arbitrary lanes/sides) compressible at all.
+//
+// A candidate is emitted only when its deflated op size beats the
+// literal-op alternative plus a per-extra-op margin for runs that will
+// split across chunk boundaries — affine extraction can never grow a
+// file. `eventsPerOp` is the chunk packing target for that margin
+// (pass UINT32_MAX on the transcode path, where each hit is one op).
+// Returns hits in order; gaps between them stay literal.
+std::vector<AffineHit> findAffineRuns(const Event* ev, size_t n,
+                                      const EncodeOptions& opt,
+                                      uint32_t eventsPerOp,
+                                      std::vector<AffineDesc>& descs) {
+    std::vector<AffineHit> hits;
+    if (!opt.affine || n < opt.minAffine) return hits;
+    const size_t nWords = (n + 63) >> 6;
+    std::vector<std::vector<uint64_t>> kinks(
+        kAffFields, std::vector<uint64_t>(nWords, 0));
+    {
+        int64_t p2[kAffFields], p1[kAffFields];
+        for (int f = 0; f < kAffFields; ++f)
+            p2[f] = p1[f] = affField(ev[0], f);
+        for (size_t k = 1; k < n; ++k) {
+            for (int f = 0; f < kAffFields; ++f) {
+                const int64_t cur = affField(ev[k], f);
+                if (k >= 2 && cur - p1[f] != p1[f] - p2[f])
+                    kinks[f][k >> 6] |= uint64_t(1) << (k & 63);
+                p2[f] = p1[f];
+                p1[f] = cur;
+            }
+        }
+    }
+    KinkIter kit[kAffFields];
+    for (int f = 0; f < kAffFields; ++f) kit[f] = KinkIter(kinks[f], n);
+
+    Buf litScratch, affScratch;
+    std::string verr;
+    size_t i = 0;
+    while (i < n) {
+        // Maximal window from i with an AP time field: bounded by the
+        // plan end, the decoder's per-op expansion bound, and the next
+        // time kink. Other fields do not bound the window — they fall
+        // back to literal columns.
+        size_t end = std::min(n, i + size_t(kMaxChunkExpand));
+        const size_t kt = kit[kAffTime].nextGE(i + 2);
+        if (kt < end) end = kt;
+        const size_t L = end - i;
+        if (L < opt.minAffine) { ++i; continue; }
+
+        AffineDesc d;
+        d.litStride = uint32_t(L);
+        for (int f = 0; f < kAffFields; ++f) {
+            const bool isAP =
+                f == kAffTime || kit[f].nextGE(i + 2) >= end;
+            if (isAP) {
+                const int64_t b0 = affField(ev[i], f);
+                const int64_t st = affField(ev[i + 1], f) - b0;
+                d.s.base[f] = b0;
+                d.s.step[f] = st;
+                d.s.mode[f] = st == 0 ? 0 : 1;
+            } else {
+                d.s.mode[f] = 2;
+                for (size_t k = 0; k < L; ++k)
+                    d.lit.push_back(uint32_t(affField(ev[i + k], f)));
+            }
+        }
+        if (!affineDescValid(ev + i, L, d, verr)) { ++i; continue; }
+
+        // Benefit gate: deflated affine op vs deflated literal op for the
+        // same events, plus ~48 B per extra op a chunk split would add.
+        litScratch.b.clear();
+        affScratch.b.clear();
+        writeLiteralAbs(litScratch, ev, L, i);
+        writeAffineOp(affScratch, d, 0, uint32_t(L));
+        const size_t litStored = storedSizeOf(litScratch.b, opt.compressLevel);
+        const size_t affStored = storedSizeOf(affScratch.b, opt.compressLevel);
+        const uint64_t splits =
+            eventsPerOp ? uint64_t(L) / eventsPerOp : 0;
+        if (affStored + splits * 48 < litStored) {
+            hits.push_back({i, uint32_t(L), uint32_t(descs.size())});
+            descs.push_back(std::move(d));
+            i += L;
+        } else {
+            // A shorter sub-window only amortizes the spec worse, so skip
+            // the rest of this time-AP span rather than rescanning it.
+            i = end;
+        }
+    }
+    return hits;
 }
 
 bool writeRaid(const std::string& path, const std::vector<Event>& events,
@@ -2856,66 +3094,14 @@ bool writeRaid(const std::string& path, const std::vector<Event>& events,
         patSection = std::move(pb.b);
     }
 
-    // ---- affine-run extraction (opt.affine -> v3 op 5) --------------------
-    // Literal plans are rescanned for runs where every wire field is a
-    // constant or arithmetic progression; each becomes an op-5 affine run.
-    // "Kink" bitsets mark indices where a field's first difference changes
-    // (second difference != 0) — the furthest an AP can reach from any start.
-    std::vector<AffineSpec> affDescs;
+    // ---- affine-run extraction (opt.affine -> op 5) ----------------------
+    // Each literal plan is rescanned for runs whose time field is an
+    // arithmetic progression; other fields go AP when kink-free and
+    // literal-column otherwise. A deflated-size benefit gate keeps
+    // affine from ever growing the file.
+    std::vector<AffineDesc> affDescs;
     uint64_t affineEvents = 0;
     if (opt.affine && n) {
-        const size_t nWords = (n + 63) >> 6;
-        std::vector<std::vector<uint64_t>> kinks(
-            kAffFields, std::vector<uint64_t>(nWords, 0));
-        {
-            int64_t p2[kAffFields], p1[kAffFields];
-            for (int f = 0; f < kAffFields; ++f)
-                p2[f] = p1[f] = affField(events[0], f);
-            for (size_t k = 1; k < n; ++k) {
-                for (int f = 0; f < kAffFields; ++f) {
-                    const int64_t cur = affField(events[k], f);
-                    if (k >= 2) {
-                        const int64_t d1 = p1[f] - p2[f];
-                        const int64_t d2 = cur - p1[f];
-                        if (d2 != d1)
-                            kinks[f][k >> 6] |= uint64_t(1) << (k & 63);
-                    }
-                    p2[f] = p1[f];
-                    p1[f] = cur;
-                }
-            }
-        }
-        // Amortized O(1) "first kink >= pos" queries; positions only move
-        // forward across the whole scan.
-        struct KinkIter {
-            const uint64_t* bits = nullptr;
-            size_t nbits = 0, nWords = 0, word = 0, base = 0;
-            uint64_t w = 0;
-            KinkIter() = default;
-            KinkIter(const std::vector<uint64_t>& b, size_t nb)
-                : bits(b.data()), nbits(nb), nWords((nb + 63) >> 6),
-                  w(b.empty() ? 0 : b[0]) {}
-            size_t nextGE(size_t pos) {
-                if (pos >= nbits) return nbits;
-                while (base + 64 <= pos) {
-                    ++word; base += 64;
-                    w = word < nWords ? bits[word] : 0;
-                }
-                if (pos > base) w &= ~uint64_t(0) << (pos - base);
-                for (;;) {
-                    if (w) {
-                        const size_t r = base + size_t(std::countr_zero(w));
-                        return r < nbits ? r : nbits;
-                    }
-                    if (++word >= nWords) return nbits;
-                    base += 64;
-                    w = bits[word];
-                }
-            }
-        };
-        KinkIter kit[kAffFields];
-        for (int f = 0; f < kAffFields; ++f) kit[f] = KinkIter(kinks[f], n);
-
         std::vector<Plan> merged;
         merged.reserve(plans.size());
         for (const Plan& pl : plans) {
@@ -2923,43 +3109,21 @@ bool writeRaid(const std::string& path, const std::vector<Event>& events,
                 merged.push_back(pl);
                 continue;
             }
-            const size_t pe = pl.evStart + pl.evCount;
-            size_t i = pl.evStart, litStart = pl.evStart;
-            while (i < pe) {
-                // Longest AP window from i: min over fields of the distance
-                // to that field's next kink (capped at the plan end and the
-                // decoder's per-op expansion bound).
-                size_t L = std::min<size_t>(pe - i, size_t(kMaxChunkExpand));
-                for (int f = 0; f < kAffFields && L > opt.minAffine; ++f) {
-                    const size_t k = kit[f].nextGE(i + 2);
-                    const size_t fieldEnd = std::min(k, pe);
-                    if (fieldEnd - i < L) L = fieldEnd - i;
-                }
-                if (L >= opt.minAffine) {
-                    AffineSpec s;
-                    for (int f = 0; f < kAffFields; ++f) {
-                        s.base[f] = affField(events[i], f);
-                        s.step[f] = affField(events[i + 1], f) - s.base[f];
-                    }
-                    if (affineRunValid(events, i, L, s)) {
-                        if (litStart < i)
-                            merged.push_back(
-                                {litStart, uint32_t(i - litStart), -1, 0, 0, 0});
-                        affDescs.push_back(s);
-                        merged.push_back(
-                            {i, uint32_t(L), -2, 0, 0,
-                             uint32_t(affDescs.size() - 1)});
-                        affineEvents += L;
-                        i += L;
-                        litStart = i;
-                        continue;
-                    }
-                }
-                ++i;
+            const size_t base = pl.evStart;
+            const auto hits = findAffineRuns(events.data() + base, pl.evCount,
+                                             opt, opt.chunkEvents, affDescs);
+            size_t cur = 0;
+            for (const AffineHit& h : hits) {
+                if (h.start > cur)
+                    merged.push_back({base + cur, uint32_t(h.start - cur),
+                                      -1, 0, 0, 0});
+                merged.push_back({base + h.start, h.len, -2, 0, 0, h.desc});
+                affineEvents += h.len;
+                cur = h.start + h.len;
             }
-            if (litStart < pe)
-                merged.push_back(
-                    {litStart, uint32_t(pe - litStart), -1, 0, 0, 0});
+            if (cur < pl.evCount)
+                merged.push_back({base + cur, uint32_t(pl.evCount - cur),
+                                  -1, 0, 0, 0});
         }
         plans = std::move(merged);
     }
@@ -2984,7 +3148,7 @@ bool writeRaid(const std::string& path, const std::vector<Event>& events,
 
     for (const Plan& pl : plans) {
         if (pl.patId == -2) {
-            const AffineSpec& d = affDescs[pl.affId];
+            const AffineDesc& d = affDescs[pl.affId];
             size_t pos = pl.evStart;
             size_t left = pl.evCount;
             while (left) {
@@ -3075,6 +3239,247 @@ bool writeRaid(const std::string& path, const std::vector<Event>& events,
                                   opt, statsOut, err);
     if (ok && statsOut) statsOut->affineEvents = affineEvents;
     return ok;
+}
+
+// ------------------------------------------------------ affine transcode --
+
+namespace {
+
+// Decodes one kOpLiteralAbs op body into events — cur is positioned just
+// after the kind byte and is left at the op's end. Mirrors emitLiteral's
+// absolute path field-for-field (the transcode re-encodes what the decoder
+// would have produced, so the two must agree exactly).
+bool decodeLiteralAbsEvents(Cur& cur, std::vector<Event>& out,
+                            std::string& err) {
+    const uint32_t n = uint32_t(cur.u32());
+    if (!cur.ok || n == 0 || n > (1u << 24)) { err = "bad literal count"; return false; }
+    out.resize(n);
+    int64_t t = cur.zig();
+    if (!cur.ok || t < 0) { err = "truncated literal"; return false; }
+    out[0].timeUs = t;
+    for (uint32_t k = 1; k < n; ++k) {
+        const uint64_t d = cur.var();
+        if (!cur.ok || !addTime(t, d, err)) { err = "truncated literal"; return false; }
+        out[k].timeUs = t;
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint64_t v = cur.var();
+        if (!cur.ok || v > 0xFFFFFFFFull) { err = "truncated literal"; return false; }
+        out[k].lengthUs = uint32_t(v);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        const int64_t p = cur.zig();
+        if (!cur.ok || p < -kFieldBound || p > kFieldBound) { err = "pitch out of range"; return false; }
+        const int64_t pv = p - 1;
+        if (pv < -1 || pv > 0x0FFFFFFF) { err = "pitch out of range"; return false; }
+        out[k].pitch = int32_t(pv);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        const int64_t l = int64_t(cur.var());
+        if (!cur.ok || l < -kFieldBound || l > kFieldBound || l < 0 || l > 255) {
+            err = "lane out of range"; return false;
+        }
+        out[k].lane = uint8_t(l);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint64_t a = cur.var();
+        if (!cur.ok || a > 0x3FF) { err = "bad note attr"; return false; }
+        out[k].side = uint8_t(a & 1);
+        out[k].kind = uint8_t((a >> 1) & 1);
+        out[k].flags = uint8_t((a >> 2) & 0xFF);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint64_t v = cur.var();
+        if (!cur.ok || v > 0xFFFF) { err = "bad note type"; return false; }
+        out[k].type = uint16_t(v);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint64_t v = cur.var();
+        if (!cur.ok || v > 0xFFFF) { err = "bad note stack"; return false; }
+        out[k].stack = uint16_t(v);
+        if (out[k].stack == 0) out[k].stack = 1;
+    }
+    return true;
+}
+
+// Skips one non-literal op body (cur positioned after the kind byte) so
+// the transcode can copy it through byte-identical. Returns false with err
+// on malformed input — the file would fail decode anyway.
+bool skipChunkOp(Cur& cur, uint8_t kind, std::string& err) {
+    switch (kind) {
+        case kOpPattern:
+            (void)cur.u32(); (void)cur.u32();
+            for (int i = 0; i < 3; ++i) (void)cur.zig();
+            break;
+        case kOpBurst:
+            (void)cur.u32(); (void)cur.u32();
+            for (int i = 0; i < 4; ++i) (void)cur.zig();
+            break;
+        case kOpGroup: {
+            const uint32_t nEnt = uint32_t(cur.u32());
+            if (!cur.ok || nEnt == 0 || nEnt > 4096) { err = "bad group count"; return false; }
+            for (uint32_t i = 0; i < nEnt; ++i) {
+                (void)cur.u32(); (void)cur.u32();
+                for (int j = 0; j < 5; ++j) (void)cur.zig();
+            }
+            break;
+        }
+        case kOpAffine: {
+            const uint32_t n = uint32_t(cur.u32());
+            if (!cur.ok || n == 0 || n > uint32_t(kMaxChunkExpand)) {
+                err = "bad affine count"; return false;
+            }
+            AffineSpec s;
+            if (!readAffineSpec(cur, s, n, nullptr, err)) return false;
+            break;
+        }
+        default:
+            err = "unexpected op in chunk payload";
+            return false;
+    }
+    if (!cur.ok) { err = "truncated op"; return false; }
+    return true;
+}
+
+}  // namespace
+
+bool transcodeAffine(const std::string& in, const std::string& out,
+                     const EncodeOptions& opt, Info* statsOut,
+                     std::string& err) {
+    err.clear();
+    Reader rd;
+    if (!rd.open(in, err)) return false;
+    const Info inInfo = rd.info();
+    const uint64_t nc = inInfo.chunkCount;
+    std::vector<char> patSection;
+    if (!rd.patternBlob(patSection, err)) { rd.close(); return false; }
+    const std::string meta = rd.metaJson();
+    std::vector<EmbeddedAsset> assets;
+    const bool assetsOk = rd.embeddedAssets(assets, err);
+
+    std::vector<ChunkOut> chunks;
+    std::vector<AffineDesc> affDescs;
+    uint64_t literalEvents = 0, affineEvents = 0, expandedTotal = 0;
+    bool failed = false;
+    for (uint64_t i = 0; i < nc && !failed; ++i) {
+        std::vector<char> payload;
+        if (!rd.chunkPayloadRaw(size_t(i), payload, err)) { failed = true; break; }
+        if (payload.size() < 12) { err = "bad chunk payload"; failed = true; break; }
+        const char* const trailer = payload.data() + payload.size() - 8;
+        const char* const opsEnd = trailer;
+        Cur cur{payload.data(), opsEnd};
+        const uint32_t opCount = cur.u32();
+        if (!cur.ok || opCount == 0 || opCount > (1u << 22)) {
+            err = "bad op count"; failed = true; break;
+        }
+        Buf body;
+        uint32_t newOps = 0;
+        bool changed = false;
+        std::vector<Event> evs;
+        for (uint32_t o = 0; o < opCount; ++o) {
+            const char* const opStart = cur.p;
+            const uint8_t kind = cur.u8();
+            if (!cur.ok) { err = "truncated op"; failed = true; break; }
+            if (kind == kOpLiteralAbs) {
+                evs.clear();
+                if (!decodeLiteralAbsEvents(cur, evs, err)) { failed = true; break; }
+                // Each hit becomes one op-5 (no chunk packing here, so no
+                // split margin — eventsPerOp = UINT32_MAX).
+                const auto hits = findAffineRuns(evs.data(), evs.size(), opt,
+                                                 UINT32_MAX, affDescs);
+                if (hits.empty()) {
+                    body.raw(opStart, size_t(cur.p - opStart));
+                    ++newOps;
+                    literalEvents += evs.size();
+                } else {
+                    changed = true;
+                    size_t c0 = 0;
+                    for (const AffineHit& h : hits) {
+                        if (h.start > c0) {
+                            writeLiteralAbs(body, evs.data(), h.start - c0, c0);
+                            literalEvents += h.start - c0;
+                            ++newOps;
+                        }
+                        writeAffineOp(body, affDescs[h.desc], 0, h.len);
+                        affineEvents += h.len;
+                        ++newOps;
+                        c0 = h.start + h.len;
+                    }
+                    if (c0 < evs.size()) {
+                        writeLiteralAbs(body, evs.data(), evs.size() - c0, c0);
+                        literalEvents += evs.size() - c0;
+                        ++newOps;
+                    }
+                }
+            } else if (kind == kOpLiteralRel) {
+                err = "relative literal outside a pattern"; failed = true; break;
+            } else {
+                if (!skipChunkOp(cur, kind, err)) {
+                    err = "chunk " + std::to_string(i) + " op " +
+                          std::to_string(o) + " kind " + std::to_string(kind) +
+                          ": " + err;
+                    failed = true; break;
+                }
+                body.raw(opStart, size_t(cur.p - opStart));
+                ++newOps;
+            }
+        }
+        if (failed) break;
+        if (cur.p != opsEnd || !cur.ok) { err = "chunk payload size mismatch"; failed = true; break; }
+        // Re-seal: u32 opCount + ops + u64 expanded trailer (copied — the
+        // rewrite preserves every event, so the count is unchanged).
+        ChunkOut co;
+        if (!changed) {
+            // Nothing was rewritten: reuse the original payload bytes.
+            co.payload.b.assign(payload.begin(), payload.end());
+            co.opCount = opCount;
+        } else {
+            Buf final;
+            final.u32(newOps);
+            final.raw(body.b.data(), body.b.size());
+            final.raw(trailer, 8);
+            // Per-chunk guarantee: keep whichever payload deflates smaller,
+            // so the transcode can never grow a chunk (deflate context makes
+            // per-op gate estimates slightly optimistic at the margins).
+            if (storedSizeOf(final.b, opt.compressLevel) <
+                storedSizeOf(payload, opt.compressLevel)) {
+                co.payload = std::move(final);
+                co.opCount = newOps;
+            } else {
+                co.payload.b.assign(payload.begin(), payload.end());
+                co.opCount = opCount;
+            }
+        }
+        Cur tc{trailer, trailer + 8};
+        co.expanded = uint32_t(tc.u64());
+        int64_t fUs = 0, lUs = 0;
+        if (!rd.chunkTimeRange(size_t(i), fUs, lUs)) {
+            err = "chunk time range unavailable"; failed = true; break;
+        }
+        co.firstEvent = expandedTotal;
+        co.firstTimeUs = fUs;
+        co.lastTimeUs = lUs;
+        expandedTotal += co.expanded;
+        chunks.push_back(std::move(co));
+    }
+    rd.close();
+    if (failed) return false;
+    if (!assetsOk) { err = "embedded assets unreadable"; return false; }
+
+    const bool ok = writeRaidDone(out, patSection, chunks, inInfo.logicalEvents,
+                                  literalEvents, inInfo.patternCount,
+                                  inInfo.uniqueEvents, inInfo.uniqueNotes,
+                                  meta, opt, statsOut, err);
+    if (!ok) return false;
+    if (!assets.empty()) {
+        std::string aerr;
+        if (!embedAssets(out, assets, aerr)) {
+            err = "assets trailer: " + aerr;
+            return false;
+        }
+    }
+    if (statsOut) statsOut->affineEvents = affineEvents;
+    return true;
 }
 
 bool writeRaidDoc(const std::string& path, const std::vector<char>& patSection,

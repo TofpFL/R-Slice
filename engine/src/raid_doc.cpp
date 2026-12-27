@@ -122,8 +122,10 @@ bool parseLiteral(Cur& c, const char* opStart, uint8_t kind, Op& op,
 constexpr int64_t kDocFieldBound = int64_t(1) << 40;
 
 // Parses one affine op (kind byte already consumed). Fills raw, n, and the
-// absolute time range. Layout mirrors raid.cpp: u32 count + 7 field specs of
-// {u8 mode, zig base, zig step (arith only)}; mode 0 = const, 1 = arith.
+// absolute time range. Layout mirrors raid.cpp: u32 count + 7 field specs;
+// mode 0 = const, 1 = arith (zig base, zig step), 2 = literal column
+// (n varints — v4). The time field may not be literal: range arithmetic
+// below needs its AP.
 bool parseAffine(Cur& c, const char* opStart, Op& op, std::string& err) {
     op.kind = kAffine;
     op.n = uint32_t(c.u32());
@@ -131,6 +133,12 @@ bool parseAffine(Cur& c, const char* opStart, Op& op, std::string& err) {
     int64_t t0 = 0, d = 0;
     for (int f = 0; f < 7; ++f) {
         const uint8_t mode = c.u8();
+        if (mode == 2) {
+            if (f == 0) { err = "affine time cannot be literal"; return false; }
+            for (uint32_t k = 0; k < op.n; ++k) (void)c.var();
+            if (!c.ok) { err = "truncated affine op"; return false; }
+            continue;
+        }
         const int64_t base = c.zig();
         int64_t step = 0;
         if (mode == 1) step = c.zig();
@@ -520,6 +528,11 @@ bool Doc::countOps(const std::vector<Op>& ops, int64_t timeBase, int64_t clipLo,
             int64_t t0 = 0, d = 0;
             for (int f = 0; f < 7 && c.ok; ++f) {
                 const uint8_t mode = c.u8();
+                if (mode == 2) {
+                    if (f == 0) { err = "affine time cannot be literal"; return false; }
+                    for (uint32_t k = 0; k < op.n; ++k) (void)c.var();
+                    continue;
+                }
                 const int64_t base = c.zig();
                 int64_t step = 0;
                 if (mode == 1) step = c.zig();

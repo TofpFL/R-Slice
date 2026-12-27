@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Prebuilt Windows binaries ship as release assets: `R-Slice-Engine` (full game build) and `R-Slice-Tools` (raid_engine CLI + raidtool GUI + tests/libs/headers/docs).
 
+## [Unreleased] — .raid format v4 affine literal columns
+
+### Added
+
+- `.raid` format **v4**: op-5 affine field mode 2 (literal column). Non-time fields may now be stored as `n` varints instead of requiring every field to be an arithmetic progression — only the time field must stay AP, so real note streams (AP time + arbitrary lanes/sides/pitches) become affine-compressible. Time-literal ops are rejected so clip/window resolution stays O(1).
+- `raid_engine affine` is now a **lossless transcode**: chunk-level literal ops are rewritten where affine wins while the pattern table, meta and all other ops pass through byte-identical — fixing the decode/re-encode path that could inflate files ~3x by resegmenting patterns.
+- Deflated-size benefit gate: the encoder emits an op-5 only when its deflated size beats the literal alternative (plus a per-split margin), and the transcode keeps whichever payload deflates smaller per chunk — affine extraction can never meaningfully grow a file.
+
+### Notes
+
+- v3 files (pure-AP affine) still decode identically; v4 is only stamped when literal columns are present.
+
 ## [Unreleased] — R-Slice noteskin system
 
 ### Added

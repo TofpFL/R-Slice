@@ -2111,34 +2111,18 @@ static int upgradeOne(const std::string& path) {
     return 0;
 }
 
-// Re-enccodes a .raid with affine (op-5, format v3) run extraction: decodes
-// the full event stream and writes a new file — the original is untouched.
-// Holds every event in memory, same constraint as any full re-encode.
+// Re-encodes a .raid with affine (op-5) run extraction as a lossless
+// transcode: chunk-level literal ops are rewritten where affine ops pay
+// off (deflated-size gated, so output never exceeds input) while the
+// pattern table, meta and all other ops pass through byte-identical —
+// unlike a decode/re-encode, the original pattern segmentation survives.
 static int affineCmd(const std::string& in, const std::string& out) {
-    raid::Reader rd;
-    std::string err;
-    if (!rd.open(in, err)) {
-        std::printf("open failed: %s\n", err.c_str());
-        return 1;
-    }
-    std::vector<raid::Event> events;
-    const uint64_t nc = rd.info().chunkCount;
-    for (uint64_t i = 0; i < nc; ++i) {
-        if (!rd.chunkEvents(size_t(i), events, err)) {
-            std::printf("decode failed at chunk %llu: %s\n",
-                        (unsigned long long)i, err.c_str());
-            rd.close();
-            return 1;
-        }
-    }
-    const std::string meta = rd.metaJson();
-    rd.close();
-
     raid::EncodeOptions opt;
     opt.affine = true;
     raid::Info info;
-    if (!raid::writeRaid(out, events, meta, opt, &info, err)) {
-        std::printf("encode failed: %s\n", err.c_str());
+    std::string err;
+    if (!raid::transcodeAffine(in, out, opt, &info, err)) {
+        std::printf("affine failed: %s\n", err.c_str());
         return 1;
     }
     std::printf("%s -> %s\n", in.c_str(), out.c_str());
@@ -2180,7 +2164,7 @@ static int upgradeCmd(int argc, char** argv) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 3) {
-        std::printf("raid_engine - RAID Engine command line tool\n"
+        std::printf("raid_engine %s - RAID Engine command line tool\n"
                     "  raid_engine convert <chart|flp|fsc> <out.raid>\n"
                     "      [--opponent-pack f.rchr] [--player-pack f.rchr]\n"
                     "      [--opponent-pack-embed f] [--player-pack-embed f]\n"
@@ -2206,7 +2190,8 @@ int main(int argc, char** argv) {
                     "  raid_engine rchr pack|list|unpack ...\n"
                     "  raid_engine upgrade <file|dir>...   re-stamp format version\n"
                     "  raid_engine affine <in.raid> <out.raid>\n"
-                    "                                   re-encode with affine ops (v3)\n");
+                    "                                   lossless affine transcode (v3/v4)\n",
+                    raid::kToolsVersion);
         return argc < 2 ? 2 : 1;
     }
     const std::string cmd = argv[1];

@@ -49,12 +49,18 @@ namespace gh::raid {
 // v2: chunk ops extended with op-3 (pattern groups) and op-4 (bursts).
 // v3: chunk op-5 (affine runs) — literal events whose wire fields are each
 //     a constant or arithmetic progression, stored as base+step per field.
+// v4: op-5 field mode 2 (literal column) — non-time fields may instead be
+//     stored as n varints, so runs only need their time field to be an
+//     arithmetic progression (real note streams: AP time + literal lanes).
 // v1 files only contain ops 0-2, which decode identically, so the reader
 // accepts all versions; writers stamp the lowest version that expresses
 // the file so older builds reject new files up front instead of failing
 // mid-decode with "unknown op kind".
-constexpr uint32_t kVersion = 3;
+constexpr uint32_t kVersion = 4;
 constexpr uint32_t kMinVersion = 1;
+// Tooling release version (raid_engine CLI, raidtool GUI, tests, libs) —
+// versioned independently of the game build in project.hxp.
+constexpr const char* kToolsVersion = "0.9.0";
 constexpr char kMagic[4] = {'R', 'A', 'I', 'D'};
 constexpr size_t kHeaderSize = 128;
 constexpr size_t kIndexEntrySize = 56;
@@ -149,7 +155,7 @@ struct Info {
     uint64_t chunkCount = 0;
     uint64_t patternCount = 0;
     uint64_t literalEvents = 0;   // events stored as literals (after dedup)
-    uint64_t affineEvents = 0;    // events stored as affine runs (v3 op 5)
+    uint64_t affineEvents = 0;    // events stored as affine runs (op 5, v3+)
     uint64_t uniqueEvents = 0;    // events stored in pattern defs (each once)
     uint64_t uniqueNotes = 0;     // stack-weighted notes in pattern defs
     uint64_t storedBytes = 0;     // chunk payload bytes after deflate
@@ -175,7 +181,7 @@ struct EncodeOptions {
     int compressLevel = 6;          // miniz level 1..10
     bool patterns = true;           // false: store every event literally
     bool affine = false;            // true: extract affine runs from literal
-                                    // plans into v3 op-5 ops (format v3)
+                                    // plans into op-5 ops (format v3/v4)
     uint32_t minAffine = 12;        // shortest affine run worth an op-5
                                     // (>= 2; only used when affine = true)
     uint32_t laneBound = 0;         // reserved for lane-range validation (0 = 256)
@@ -649,9 +655,20 @@ bool writeRaidDoc(const std::string& path, const std::vector<char>& patSection,
                   uint64_t uniqueNotes, std::string_view metaJson,
                   const EncodeOptions& opt, Info* statsOut, std::string& err);
 
-// Minimum format version a sealed chunk payload requires (1, 2 or 3).
+// Minimum format version a sealed chunk payload requires (1-4).
 // See raid.cpp payloadMinVersion.
 uint32_t chunkPayloadVersion(const std::vector<char>& payload);
+
+// Lossless affine transcode: rewrites a .raid's chunk-level literal ops
+// into affine (op-5) runs where they pay off, leaving the pattern table,
+// meta and every non-literal op byte-identical. Unlike a decode/re-encode
+// this preserves the original pattern segmentation exactly, so the output
+// can never be larger than the input (the encoder only emits an affine op
+// when its deflated size beats the literal alternative). Embedded asset
+// trailers are carried over. `opt.affine`/`opt.minAffine` tune extraction.
+bool transcodeAffine(const std::string& in, const std::string& out,
+                     const EncodeOptions& opt, Info* statsOut,
+                     std::string& err);
 
 // Quick magic check without parsing the index.
 bool isRaidFile(const std::string& path);
